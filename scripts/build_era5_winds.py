@@ -39,6 +39,7 @@ import xarray as xr
 from swotxai.pipeline.io_utils import _save
 
 NCAR = "nsf-ncar-era5/e5.oper.an.sfc"
+REFRESH: list[str] = []  # YYYYMM months to drop from an existing pkl and refetch (--refresh-months, 2026-11-30)
 
 # [lon, lat] corners, matching build_science_colocations.py
 REGIONS = {
@@ -113,7 +114,7 @@ def build(mission: str, regions: list[str], force: bool, months: list[str] | Non
     }
     # months each region still needs: all of them for a new/forced pkl, else the
     # requested months absent from the existing pkl's time axis (append mode)
-    need = {r: [m for m in months if force or not outs[r].exists() or m not in have_months(outs[r])]
+    need = {r: [m for m in months if force or not outs[r].exists() or m in REFRESH or m not in have_months(outs[r])]
             for r in regions}
     todo = [r for r in regions if need[r]]
     for r in regions:
@@ -166,6 +167,8 @@ def build(mission: str, regions: list[str], force: bool, months: list[str] | Non
         if out.exists() and not force:  # append to the existing record
             with open(out, "rb") as fh:
                 old = pickle.load(fh)
+            if REFRESH:
+                old = old.sel(time=~old["time"].dt.strftime("%Y%m").isin(REFRESH))
             ds = xr.concat([old, ds], dim="time").sortby("time")
         out.parent.mkdir(parents=True, exist_ok=True)
         _save(ds, out)
@@ -183,7 +186,10 @@ def main() -> None:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--months", nargs=2, metavar=("START", "END"),
                     help="YYYY-MM YYYY-MM inclusive; overrides the mission's default window")
+    ap.add_argument("--refresh-months", default="", help="comma list of YYYY-MM already in the pkl to drop and refetch (zeroed uswc 2024-10)")
     args = ap.parse_args()
+    global REFRESH
+    REFRESH = [m.replace("-", "") for m in args.refresh_months.split(",") if m]
     months = None
     if args.months:
         a, b = (np.datetime64(m, "M") for m in args.months)

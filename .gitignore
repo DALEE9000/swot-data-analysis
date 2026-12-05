@@ -185,6 +185,9 @@ CLAUDE.md
 /papers/*
 # the manuscript sources are tracked; everything else under papers/ (PDF library, notes) stays local
 !/papers/manuscript/
+# slide decks: the build script and poster frames are tracked, the .pptx (embedded movies, 50 MB) stays local
+!/papers/slides/
+/papers/slides/*.pptx
 /papers/manuscript/*.log
 /papers/manuscript/*.aux
 /papers/manuscript/*.bbl

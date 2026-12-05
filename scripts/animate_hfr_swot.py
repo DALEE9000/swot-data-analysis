@@ -12,7 +12,7 @@ cache (HFR_ANIM_ROOT/hfr_daily/<region>/<year>.nc, rebuilt when the archive
 gets newer files, which also drops that year's frames so they re-render); SWOT
 from the regridded pkls under experiments/<region>/swot_cycles/ (science and
 calval). Frames: HFR_ANIM_ROOT/frames/<region or continent>/<day>.png
-(skipped when present). MP4s: docs/figures/hfr_animations/<name>_hfr_swot.mp4.
+(skipped when present). MP4s: docs/figures/hfr_animations/<name>/<name>_hfr_swot.mp4.
 
 Usage:
     python scripts/animate_hfr_swot.py --build-daily                 # refresh the daily cache, all regions
@@ -45,7 +45,7 @@ import cmocean
 from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from animate_hfr_regions import DPI, VMAX, HOURLY_FILE, archive_folder, assemble, daily_fields, log  # noqa: E402  (also sets the Computer Modern rcParams)
+from animate_hfr_regions import DPI, VMAX, HOURLY_FILE, archive_folder, assemble, daily_fields, log, resolve_cmap  # noqa: E402  (also sets the Computer Modern rcParams)
 from swotxai.presets import REGION_META  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -59,6 +59,7 @@ CONTINENTS = {
 }
 RANGE_FILE = re.compile(r"(\d{8})_(\d{8})\.nc4?$")
 SWOT_MAX_AGE = 10   # days
+CMAP = cmocean.cm.speed   # 2026-11-30: --cmap overrides
 FIG_W = 12.0        # inches; 2400 px at DPI 200
 
 
@@ -150,7 +151,8 @@ def swot_index(rid: str) -> dict[str, list[xr.Dataset]]:
         n = 0
         for entries in data.values():
             for e in entries:
-                if "time" in e.coords and not np.isnat(e["time"].values) and "ugos_filtered" in e:
+                if "time" in e.coords and not np.isnat(e["time"].values) and "ugos_filtered" in e \
+                        and np.isfinite(e["ugos_filtered"].values).any():   # 2026-11-30: land-side swaths (133 uswc days) used to count as a pass and draw nothing
                     idx.setdefault(str(e["time"].values.astype("datetime64[D]")), []).append(
                         e[["ugos_filtered", "vgos_filtered"]].load())
                     n += 1
@@ -196,7 +198,7 @@ class Panel:
 
     def add_grid(self, key: str, lat: np.ndarray, lon: np.ndarray) -> None:
         z = np.full((lat.size, lon.size), np.nan, "float32")
-        qm = self.ax.pcolormesh(lon, lat, z, cmap=cmocean.cm.speed, vmin=0, vmax=VMAX,
+        qm = self.ax.pcolormesh(lon, lat, z, cmap=CMAP, vmin=0, vmax=VMAX,
                                 transform=ccrs.PlateCarree(), zorder=1)
         s = self._step(float(abs(lon[1] - lon[0])))
         LO, LA = np.meshgrid(lon[::s], lat[::s])
@@ -221,7 +223,7 @@ class Panel:
         lat, lon = e["lat"].values, e["lon"].values
         u, v = e["ugos_filtered"].values, e["vgos_filtered"].values
         spd = np.ma.masked_invalid(np.hypot(u, v))
-        self.temp.append(self.ax.pcolormesh(lon, lat, spd, cmap=cmocean.cm.speed, vmin=0, vmax=VMAX,
+        self.temp.append(self.ax.pcolormesh(lon, lat, spd, cmap=CMAP, vmin=0, vmax=VMAX,
                                             transform=ccrs.PlateCarree(), zorder=1, shading="auto"))
         s = self._step(float(np.nanmedian(np.abs(np.diff(lon, axis=1)))))
         self.temp.append(self.ax.quiver(lon[::s, ::s], lat[::s, ::s], u[::s, ::s], v[::s, ::s], scale=1 / self.arrow_px,
@@ -330,11 +332,14 @@ def main() -> None:
     ap.add_argument("--regions", default="", help="comma list of REGION_META ids, or all")
     ap.add_argument("--continents", default="", help=f"comma list of {list(CONTINENTS)}, or all")
     ap.add_argument("--fps", type=int, default=24)
+    ap.add_argument("--cmap", default="speed", help="speed colormap: a cmocean name or a matplotlib one (both panels)")
     ap.add_argument("--assemble-only", action="store_true")
     ap.add_argument("--redo-from", default=None, help="re-render frames from this day (YYYY-MM-DD) even if present")
     ap.add_argument("--limit", type=int, default=None, help="render at most this many frames (testing)")
     ap.add_argument("--since", default=None, help="also write <name>_hfr_swot_since<YYYY>.mp4 from frames on or after this day (the SWOT era)")
     a = ap.parse_args()
+    global CMAP
+    CMAP = resolve_cmap(a.cmap)
     all_rids = [r for r in REGION_META if archive_folder(r)]
     regions = all_rids if a.regions == "all" else [r for r in a.regions.split(",") if r]
     conts = list(CONTINENTS) if a.continents == "all" else [c for c in a.continents.split(",") if c]
@@ -350,13 +355,14 @@ def main() -> None:
         else:
             frames = render(name, label, rids, extent_of(rids), a.redo_from, a.limit)
         if frames and not a.limit:
-            main = OUT / f"{name}_hfr_swot.mp4"
+            (OUT / name).mkdir(exist_ok=True)   # 2026-11-30: one folder per region / continent
+            main = OUT / name / f"{name}_hfr_swot.mp4"
             if not (a.assemble_only and a.since and main.exists()):   # --assemble-only --since: cuts only
                 assemble(frames, main, a.fps)
             if a.since:
                 sub = [f for f in frames if f.stem >= a.since]
                 if sub:
-                    assemble(sub, OUT / f"{name}_hfr_swot_since{a.since[:4]}.mp4", a.fps)
+                    assemble(sub, OUT / name / f"{name}_hfr_swot_since{a.since[:4]}.mp4", a.fps)
     log("done")
 
 

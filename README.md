@@ -119,7 +119,7 @@ pkill -f "streamlit run"                 # stop by name
 
 `docs/replication.md` walks three levels: regenerate the figures from tracked results (minutes), rebuild the data and retrain the champion from public sources (days), and rerun the LLM-guided search (not replayable; audit trail in `database.jsonl`). Exact package versions: `requirements-lock.txt`. Data archive manifest with SHA-256: section 2.7 there. A visual map of the whole chain, sources to figures, is `docs/pipeline-map.md`.
 
-Manuscript scaffold and the dated experimental briefing (LaTeX, with the mathematics): `papers/manuscript/`; `bash papers/manuscript/build.sh` builds `main.pdf` and `briefing.pdf` and pulls the baselines equations from `docs/methods-equations/`.
+Manuscript scaffold and the dated experimental briefing (LaTeX, with the mathematics): `papers/manuscript/`; `bash papers/manuscript/build.sh` builds `main.pdf` and `briefing.pdf` and pulls the baselines equations from `docs/methods-equations/`. Since the 2026-11-29 disk swap Windows has no TeX; build from WSL's TeX Live instead: `wsl -e bash -lc 'cd /mnt/c/Users/david/documents/columbiaocean/SWOT-data-analysis && bash papers/manuscript/build.sh briefing'`.
 
 ---
 
@@ -342,8 +342,9 @@ python scripts/baselines_eval.py --run evolve_uswc_v1 --buffer-days 7
 
 # HFR truth tiers for the held-out rows (raw hourly, 18-h and 48-h zero-phase
 # Butterworth, plus a rebuilt 25-h mean that must reproduce the stored
-# target exactly) from the hourly HFRNet files on the external drive
-# (Z:\data_repository\columbia_oceanography\HFR\Code\Data). Writes
+# target exactly) from the hourly HFRNet files under HFR_DATA_ROOT (default
+# C:\Users\david\Documents\columbiaocean\HFR\Code\Data since 2026-11-29; the
+# Z: external drive holds the backup copy). Writes
 # baselines/tiers_{rid}.npz; baselines_eval.py picks them up automatically:
 python scripts/hfr_tiers.py --regions uswc,usegc,prvi,ushi
 
@@ -505,6 +506,17 @@ The supervised-learning targets: HFR `u`/`v` interpolated onto each pass's SWOT 
 | `hfr_convert_networks.py` | European-node and IMOS files → HFRNet-style monthly hourly archives `<region>_<res>_Resolution_hourly/` (QC 1-2 kept, nearest-cell binning to a regular grid, networks merged per region) for `build_hfr_multires.py` |
 | `phase2_features.py` | Phase 2 feature matrices on the frozen holdout rows: ERA5 10 m wind at 8 lags (3 h to 8 d) before each SWOT observation, Coriolis parameter, sin/cos of day of year → `experiments/holdout/<rid>_p2.npz` (19 columns per row; no download) |
 | `phase2_candidate.py` | The evolve champion `gen031_00` verbatim plus one addition: columns after `n_stencil_cols` are per-row scalars routed to the dense path; what `holdout_eval.py --train --featset` runs |
+| `fetch_static_covariates.py` | Phase 3 (2026-11-30): GEBCO 2024 bathymetry (7.5 GB), FES2014 tidal elevations and currents (M2 S2 N2 K1 O1 extracted from the AVISO tarballs), Holte Argo mixed-layer climatology → `experiments/static/`; resumable (`.part` + `manifest.jsonl`), `--estimate` prints sizes; all free, no S3 |
+| `evolve_transfer_data.py` | Transfer-objective evolve folds (2026-12-02): `us_to_eu`, `eu_to_us`, `mid_to_edge` (mid-latitude coasts → tropical and subpolar coasts), year-one rows from the frozen tables selected by `HOLDOUT_K` / `HOLDOUT_CYCLES_END`, all inputs kept, Coriolis column appended → `experiments/evolve/<name>/folds/<fold>/{data.npz,data_meta.json}` for `evolve.py --folds` |
+| `evolve_linear_control.py` | Four-coefficient linear control (centre-cell geostrophy + wind, least squares) fitted on each evolve fold's training rows and scored with the harness's per-region protocol → `experiments/evolve/<name>/linear_control.json` (2026-12-02); streams the tables so it can run beside the search |
+| `evolve_champion_eval.py` | Retrain or ablate an evolve candidate on its frozen folds with a chosen budget (`--budget-min`, `--max-epochs`), optionally with the CNN ensemble removed (`--m-ens 0`), save the fitted gains and network weights (`--save`), score with the fold protocol (plain and floored). Output `experiments/evolve/<run>/champion/<tag>/` (2026-12-03) |
+| `evolve_transfer_linear_seed.py` | Evolve seed program: the four-coefficient linear control (centre geostrophy + wind, least squares) with the 9x9 input layout documented in its header; seed of the unsteered replication run `evolve_transfer_v2r` (2026-12-03) |
+| `evolve_champion_transfer.py` | Final transfer tests of an evolve candidate on unseen coasts and years from the 9x9 tables: presets `au_zeroshot` (train US+EU 001-016, test the 7 AU regions), `eu_time` (EU 017-058), `us_loro` / `au_loro` (leave one region out, test 017-058); trains once through the sandbox runner, scores per region with the fold protocol and fits the linear control on the same rows. Output `experiments/evolve/<run>/champion/<tag>/scores.{json,md}` (2026-12-03) |
+| `evolve_hourly_data.py` | Freeze the hourly-target evolve folds (v3): same 9x9 transfer folds as v2, target = detided radar current at one hour offset per row (-12..+12 h every 3 h, from `<rid>_hourly.npz`), extra inputs offset_h + ERA5 wind lags at the target hour + slab current, f_1e4 last (2026-12-03) |
+| `evolve_hourly_seed.py` | Seed of the v3 hourly run: the daily transfer champion gen021_01 with its network removed (M_ens = 0); ignores the hourly columns, so it predicts the day mean at every hour (daily fitness 0.1567) (2026-12-03) |
+| `evolve_hourly_offset_skill.py` | Skill against hours from the SWOT pass for candidates of the hourly evolve run on the transfer folds, from saved predictions (no training); writes `offset_skill.json` and `docs/figures/holdout/hourly_offset_skill_transfer.{png,svg}` |
+| `evolve_transfer_seed.py` | Generation-zero program of the transfer run: the 2026-11 champion (`gen031_00`) with an input-selection prelude (`STENCIL`, `DROP`, `USE_CORIOLIS`) that takes the inner 3x3 of the 9x9 tables and zeroes the static inputs |
+| `phase3_features.py` | Phase 3 feature matrices on the frozen holdout rows: depth, slope, coast distance, tidal elevation and current amplitude, mixed-layer depth, Ekman velocity scale → `experiments/holdout/<rid>_p3.npz` (7 columns; the transfer experiment's inputs, radar-free and observation-based) |
 | `phase2_trees_candidate.py` | LightGBM learner (CPU build) with the evolve-candidate interface, one regressor per component, early stopping on the last 10 % of time-ordered rows; `holdout_eval.py --learner trees` runs it on the same data as the champion (folder suffix `@trees`) |
 | `hourly_targets.py` | Hourly radar targets for the holdout rows: reads the raw 6 km hourly archive on Z: at the radar cells the rows touch, fits M2 S2 N2 K1 O1 per cell on the training year, writes `experiments/holdout/<rid>_hourly.npz` (raw and tidal series on an hourly axis, row-to-cell index; no download) |
 | `hourly_eval.py` | The hourly experiment (25 rows per pass): same stencil rows, target = detided radar current at −12..+12 h from the pass every 3 h, wind lags 0-48 h and a Pollard-Millard slab current recomputed at the target hour, offset as an input; trains the champion copy on uswc+usegc year one (`--train o|ow|ofsw`, `--target raw` for the undetided control, `--pert` for the response rows), scores by offset with block bootstrap (`--score`), draws `hourly_skill_offset`, `hourly_tide_effect`, `hourly_wind_response` (`--figures`) |
@@ -536,7 +548,7 @@ python scripts/animate_hfr_regions.py                       # all 19 regions, ~2
 python scripts/animate_hfr_regions.py --regions uswc,au_rot --fps 24
 python scripts/animate_hfr_regions.py --assemble-only       # rebuild the MP4s from cached frames
 ```
-Output `docs/figures/hfr_animations/<region>_daily.mp4` (MP4s are gitignored); logs `archive/hfr_anim_frames/anim_{A,B,C,D}.log`.
+Output `docs/figures/hfr_animations/<region>/<region>_daily.mp4` (one folder per region since 2026-11-30; MP4s are gitignored); logs `archive/hfr_anim_frames/anim_{A,B,C,D}.log`.
 
 Full radar records and every SWOT science cycle (started 2026-11-07; all free, nothing touches S3). Radar fetchers are resumable; the SWOT download runs as four workers over disjoint cycle ranges with their own manifests (`--manifest-tag`) and per-worker temp granules; cycles past the reprocessing (033-058 as of Nov 2026, 032 split) come from AVISO's `Expert/forward` folder automatically:
 
@@ -551,8 +563,16 @@ python scripts/fetch_hfrnet.py            # plan only; add --go to fetch the US 
 R=uswc,usegc,gak,glna,prvi,ushi,eu_biscay,eu_galicia,eu_wmed,eu_tirlig,eu_gbight,eu_norway,au_rot,au_turq,au_cof,au_newc,au_sag,au_nwa,au_corl
 python scripts/build_science_colocations.py --regions $R --phase download --cycles 017-027 --manifest-tag _ext1   # x4 workers: 028-038, 039-048, 049-058
 python scripts/build_science_colocations.py --regions $R --phase pkl --cycles 001-058    # appends the new cycles to each region's existing pkl
+python scripts/build_science_colocations.py --regions $R --phase download --cycles 058 --manifest-tag _ext15   # 2026-11-30: refill cycle 058 (23 Oct-12 Nov), which was still in progress when first fetched on 10 Nov; the manifest skips granules already on disk
+python scripts/build_science_colocations.py --regions $R --phase download --cycles 059 --manifest-tag _ext13   # 2026-11-30: cycle 059 (12 Nov-3 Dec, in progress; rerun after 3 Dec to complete it); two workers US / EU+AU
+python scripts/build_science_colocations.py --regions $R --phase pkl --cycles 001-059 --refresh-cycles 058,059   # append mode skips cycles the pkl already has, so cycles first appended while in progress must be named here to be regridded again
+python scripts/build_hfr_multires.py --targets <19 targets as above> --refresh-cycles 055,056,057,058,059   # same rule for the 25-h targets: cycles first built before the radar record reached their passes
+bash SWOT_L3/science/extend_2026-11-30.sh                 # 2026-11-30: waits for the cycle 058/059 downloads, then the two refreshes above (EXTEND DONE)
+python scripts/fetch_hfr_imos.py --sites ROT,TURQ,COF,NEWC,SAG,NWA,CORL --start 2026-04-01 --end 2026-11-29   # 2026-11-30 tail check; IMOS publishes with a lag
 python scripts/build_era5_winds.py --mission science --regions eu_biscay,eu_galicia,eu_wmed,eu_tirlig,eu_gbight,eu_norway,au_rot,au_turq,au_cof,au_newc,au_sag,au_nwa,au_corl   # public NCAR mirror, anonymous, $0; ~2 min/month
-python scripts/build_era5_winds.py --mission science --months 2024-08 2026-10 --regions $R   # append mode: only months missing from each pkl are fetched (mirror lags ~2 months; rerun to extend)
+python scripts/build_era5_winds.py --mission science --months 2024-08 2026-10 --regions $R   # append mode: only months missing from each pkl are fetched (mirror lags 3+ months: on 2026-11-30 its last month was 2026-08; rerun weekly to extend)
+python scripts/build_era5_winds.py --mission science --months 2024-10 2024-10 --regions uswc --refresh-months 2024-10   # 2026-11-30: drop a month already in the pkl and refetch it (uswc era5_v zeroed 24-30 Oct 2024 by the disk event)
+bash SWOT_L3/science/era5_fix_ext_2026-11-30.sh   # 2026-11-30: the uswc repair above; then era5_ext2_2026-11-30.sh = --months 2024-08 2026-11 --regions <the 19 radar regions> (approved $0 fetch, ~3 GB/month; never "all": that includes akns, which has no pkl)
 HFR_DATA_ROOT='Z:\data_repository\columbia_oceanography\HFR\Code\Data' python scripts/build_hfr_multires.py --targets uswc_6km,usegc_6km,gak_2km,glna_6km,prvi_6km,ushi_6km,eu_biscay_5km,eu_galicia_6km,eu_wmed_3km,eu_tirlig_2km,eu_gbight_2km,eu_norway_5km,au_rot_4km,au_turq_6km,au_cof_1km,au_newc_6km,au_sag_4km,au_nwa_7km,au_corl_6km   # append the new cycles' 25-h radar targets (local archives, no S3)
 python scripts/duacs_pull.py --regions $R --start 2024-07-01T00:00:00 --end 2026-10-31T23:59:59   # DUACS baseline for the new window (Copernicus, free)
 ```
@@ -564,6 +584,26 @@ python scripts/holdout_eval.py --freeze usegc --chunk 10   # big regions: flatte
 python scripts/holdout_eval.py --train all           # eleven retrains of the champion recipe on the GPU, 5-35 min each
 python scripts/holdout_eval.py --train us_y1,all_y1,not_us_y1 --seeds 43,44   # extra seeds; the scorer averages every pred_seed*.npz
 python scripts/holdout_eval.py --train us_wo_uswc_y1,us_wo_usegc_y1,us_wo_prvi_y1,us_wo_ushi_y1   # leave-one-region-out within the US
+python scripts/fetch_static_covariates.py --estimate              # Phase 3 (2026-11-30): sizes of GEBCO / FES2014 / Argo MLD, then run without the flag to fetch (14 GB, $0, resumable)
+python scripts/phase3_features.py                                 # <rid>_p3.npz: depth, slope, coast_km, tide_amp_m, tide_cur_ms, mld_m, ek_ms
+HOLDOUT_K=9 HOLDOUT_CYCLES_END=16 python scripts/holdout_eval.py --freeze <regions> --chunk 8   # 9x9 stencil tables of cycles 001-016: experiments/holdout/<rid>_k9_c16.npz (2026-12-02)
+HOLDOUT_K=9 HOLDOUT_CYCLES_END=16 python scripts/evolve_transfer_data.py --name evolve_transfer_v2   # the three transfer folds
+python scripts/evolve_linear_control.py                            # linear control on the v2 folds (fitness -0.10 against the network's 0.14 at candidate 44)
+python scripts/evolve_hourly_offset_skill.py   # per-offset skill of the hourly run on unseen coasts
+# network ablation / full-budget retrain of the transfer champion (2026-12-03)
+python scripts/evolve_champion_eval.py --candidate gen021_01 --tag nocnn --m-ens 0 --save
+python scripts/evolve_champion_eval.py --candidate gen021_01 --tag retrain --budget-min 60 --max-epochs 300 --save
+bash SWOT_L3/science/evolve_transfer_v2r_2026-12-03.sh      # unsteered replication from the linear seed (floored fitness, per-region tables, failures shown)
+bash SWOT_L3/science/freeze_k9_c58_2026-12-03.sh            # 9x9 tables over cycles 001-058 for the US + Australian final tests (<rid>_k9.npz)
+bash SWOT_L3/science/freeze_k9_c58_eu_2026-12-03.sh         # same for the six EU regions (waits for the US+AU chain)
+bash SWOT_L3/science/post_v2r_2026-12-03.sh                 # after the replication run: retrain, then au_zeroshot, eu_time, us_loro presets of
+python scripts/evolve_champion_transfer.py --preset au_zeroshot   # scripts/evolve_champion_transfer.py (each waits for its tables)
+bash SWOT_L3/science/evolve_hourly_v3_2026-12-03.sh          # hourly-target search v3: waits for the replication run and the freezes, builds the folds, runs 25 x 4
+HOLDOUT_K=9 HOLDOUT_CYCLES_END=16 python scripts/evolve_hourly_data.py --name evolve_hourly_v3   # folds only
+bash SWOT_L3/science/evolve_transfer_v2_2026-12-02.sh              # freeze + folds + evolve.py --folds ... --seed-candidate scripts/evolve_transfer_seed.py --fitness per_region_buffered --fitness-buffer-days 0 --mutator claude-cli --generations 25 --children 4 --timeout-min 12 --wildcard-every 3; resumable
+python scripts/holdout_eval.py --train us_wo_uswc_y1,us_wo_usegc_y1,us_wo_prvi_y1,us_wo_ushi_y1,us_y1 --featset p3 --noloc   # hedge (2026-12-01): same, with the location-identifying stencil columns (mdt, ugosa, vgosa) zeroed; folder <variant>+p3~noloc
+python scripts/holdout_eval.py --train us_wo_uswc_y1 --featset p3  # transfer experiment: leave-one-region-out with the environment columns (also p3w, p3fsw); --score adds geos_cal+wind_lsq_loro, the linear control fitted on the other US regions
+bash SWOT_L3/science/phase3_chain_2026-11-30.sh                   # unattended: waits for the fetches, builds <rid>_p3.npz, trains the 4 LORO + us/all/not_us variants with p3 (seed 42), rescores, draws docs/figures/holdout/transfer_p3
 python scripts/holdout_eval.py --score --figures     # experiments/holdout/results.{json,md}, docs/figures/holdout/
 python scripts/hourly_targets.py uswc usegc          # hourly detided targets, experiments/holdout/<rid>_hourly.npz (1-2 h per region, reads Z:)
 python scripts/hourly_eval.py --train o; python scripts/hourly_eval.py --train ow; python scripts/hourly_eval.py --train ofsw --pert   # 25 rows per pass, three feature sets
@@ -576,21 +616,22 @@ bash SWOT_L3/science/hourly_queue3.sh                     # after it: slab dampi
 bash SWOT_L3/science/hourly_targets_euau.sh               # hourly targets for the 13 EU/AU networks (native-resolution archive folders resolved by hourly_targets.py)
 bash SWOT_L3/science/hourly_queue4.sh                     # after both: eu_y1/au_y1 seeds 43/44, then the seven hourly trainings + score/figures/daily per continent (--regions eu6|au7)
 bash SWOT_L3/science/hourly_queue5.sh                     # rerun of queue4's trainings after the zero-row guard (eu_gbight / au_cof have no detided rows and are skipped)
+python papers/slides/build_group_deck_2026-11-20.py      # group-meeting deck, .pptx and .pdf twin (python-pptx + matplotlib; figures from docs/figures, movies from docs/figures/hfr_animations)
 python scripts/methods_diagrams.py                        # method schematics -> docs/figures/methods/
 python scripts/hourly_eval.py --score --figures     # experiments/holdout/hourly_results.{json,md}, docs/figures/holdout/hourly_*
 python scripts/hourly_eval.py --daily               # average the hourly predictions per pass, score as a daily product -> experiments/holdout/hourly_daily.{json,md}
 ```
 Logs: `SWOT_L3/science/fetch_hfr_eu_full_{A,B,C}.log`, `fetch_hfr_imos_full.log`, `fetch_hfrnet_{A,B}.log`, `download_ext_{1..8}.log`. About 65 s per granule per SFTP worker (11 MB granules; AVISO is slow, not the disk), 184 passes per cycle over the 19 regions, so 42 cycles take about a day and a half with four workers.
 
-HFR and SWOT side by side (per region and per continent; the daily cache and frames live on Z: because C: is nearly full):
+HFR and SWOT side by side (per region and per continent; since 2026-11-30 the daily cache and frames live on C: under `archive/hfr_anim`, the `HFR_ANIM_ROOT` default, and the radar archive under the `HFR_DATA_ROOT` default):
 
 ```bash
-export HFR_DATA_ROOT='Z:\data_repository\columbia_oceanography\HFR\Code\Data'
-export HFR_ANIM_ROOT='Z:\data_repository\columbia_oceanography\SWOT-data-analysis\archive\hfr_anim'
+bash SWOT_L3/science/anim_refresh_2026-11-30.sh   # 2026-11-30 refresh after the record extension: per-region --redo-from at the first changed day, then continents, then --since cuts
+bash SWOT_L3/science/anim_dense_2026-11-30.sh     # 2026-11-30 evening: every frame again with --cmap dense (any cmocean or matplotlib name; default speed), land-side passes no longer count as a pass
 python scripts/animate_hfr_swot.py --build-daily --regions all           # daily cache, then region movies (split over four shells)
 python scripts/animate_hfr_swot.py --continents all                      # continent movies, after every region's cache exists
 python scripts/animate_hfr_swot.py --regions all --redo-from 2024-07-01  # after new SWOT cycles land in the pkls
 python scripts/animate_hfr_swot.py --assemble-only --regions all --continents all
 python scripts/animate_hfr_swot.py --assemble-only --regions all --continents all --since 2023-04-01   # SWOT-era cuts only
 ```
-Output `docs/figures/hfr_animations/<region|continent>_hfr_swot.mp4` and, with `--since`, `<name>_hfr_swot_since2023.mp4` (frames from that day on, so the SWOT era is the whole film instead of the last fifth); logs `$HFR_ANIM_ROOT/render_{A,B,C,D}.log`.
+Output `docs/figures/hfr_animations/<name>/<name>_hfr_swot.mp4` (`<name>` a region or continent, one folder each since 2026-11-30) and, with `--since`, `<name>/<name>_hfr_swot_since2023.mp4` (frames from that day on, so the SWOT era is the whole film instead of the last fifth); logs `$HFR_ANIM_ROOT/render_{A,B,C,D}.log`.

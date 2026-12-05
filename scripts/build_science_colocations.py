@@ -51,6 +51,7 @@ REMOTE_ROOT = "swot_products/l3_karin_nadir/l3_lr_ssh/v3_0/Expert/reproc"
 # the forward stream, same file format. Per cycle both folders are listed and
 # a pass present in both is taken from reproc.
 FORWARD_ROOT = "swot_products/l3_karin_nadir/l3_lr_ssh/v3_0/Expert/forward"
+REFRESH: list[str] = []   # set from --refresh-cycles in main()
 
 S3_BUCKET = "swot-ai-ssv"
 
@@ -325,6 +326,8 @@ def phase_pkl(regions: list[str], force: bool = False) -> None:
             # that the pkl lacks (the 2026-11 extension to the forward-stream cycles)
             with open(out, "rb") as fh:
                 data = pickle.load(fh)
+            for c in REFRESH:   # 2026-11-30: cycles that were still in progress when first appended are regridded again
+                data.pop(c, None)
             todo = [c for c in CYCLES if c not in data and (region_dir(r) / f"cycle_{c}").exists()]
             if not todo:
                 log(f"{r}: {out} exists, nothing to append — skipping (use --force-pkl to rebuild)")
@@ -606,11 +609,15 @@ def main() -> None:
                     help="orbit phase: science (cycles 1-16) or calval (474-578)")
     ap.add_argument("--cycles", default=None,
                     help="override the mission's cycle list, e.g. 017-058 or 017,020,033")
+    ap.add_argument("--refresh-cycles", default="",
+                    help="append mode: comma list of cycles to regrid again even though the pkl has them "
+                         "(a cycle downloaded while still in progress, e.g. 058,059)")
     ap.add_argument("--manifest-tag", default="",
                     help="suffix for the manifest file so parallel download workers do not clobber each other")
     args = ap.parse_args()
 
-    global MISSION, SPH_SCIENCE, LOCAL_ROOT, MANIFEST, CYCLES
+    global MISSION, SPH_SCIENCE, LOCAL_ROOT, MANIFEST, CYCLES, REFRESH
+    REFRESH = [c.strip().zfill(3) for c in args.refresh_cycles.split(",") if c.strip()]
     MISSION = args.mission
     SPH_SCIENCE = _m()["sph"]
     LOCAL_ROOT = _m()["local"]

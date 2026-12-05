@@ -1,0 +1,88 @@
+{
+ "pooled": true,
+ "mission": "science",
+ "fold": "eu_to_us",
+ "task": "TRANSFER OBJECTIVE (2026-12-02). Each candidate is trained once per fold and scored on regions it never trained on: fold us_to_eu (US coasts -> European coasts), eu_to_us (the reverse), mid_to_edge (mid-latitude coasts, 32-48 N -> tropical and subpolar coasts, 18-21 N and 42-70 N). Fitness = mean over folds of the mean over held-out regions of mean(R2_u, R2_v). A four-coefficient linear model (calibrated geostrophy + wind) reaches about 0.1-0.3 on a coast it never saw; the seed reaches that bar; beat it. INPUT LAYOUT: 8 base fields x 81 stencil cells (9x9 window around the radar cell, 2 km SWOT grid, row-major, feature-major), then ONE extra column: the Coriolis parameter f x 1e4 from the row's latitude. The seed selects the inner 3x3 and ignores f; a wider window (5x5, 7x7, 9x9) and f are yours to try. KNOWN FROM ABLATIONS: mdt, ugosa_filtered and vgosa_filtered are static per cell (mdt is a fixed map; ugos - ugosa is the fixed mean current), and a network that sees them keys on location and collapses on an unseen coast (R2 -0.4 to -1.5). The seed zeroes them; re-admitting them must earn its place on this fitness. Depth, tide and mixed-layer columns were tried and did not help transfer. ARCHITECTURE: be bold. Structural changes (CNN over the stencil image, attention over cells, physics-constrained heads, mixture of experts by flow regime, different losses) are welcome when the leaderboard shows a direction with large gains; follow large gains, not small refinements. MEMORY: X_train at the full 9x9 stencil is up to 2 GB; keep it on CPU, batch to the 4 GB GPU, and subsample rows or use a narrower window if you build wide intermediate arrays. STEER (2026-12-02 10:40, after 31 candidates plateaued at fitness 0.08): the single largest lever is the Gulf of Alaska (gak) in the mid_to_edge fold, where every candidate so far scores R2 between -1.2 and -3 (u and v); because the fold fitness is a plain mean over its five regions, that one region alone costs about 0.1 of total fitness, and a candidate that merely predicted near zero there (R2 about 0) would gain more than every improvement since generation 2 combined. A subpolar, narrow, tidal and wind-driven shelf current the net has never seen: shrink amplitude where latitude or local signal strength says the training-coast gains do not apply. Conversely the German Bight, Norway and the Ligurian Sea are shallow tidal shelf seas where altimetric geostrophy carries little of the real current; treat their flat scores as an input ceiling and do not spend candidates chasing them.",
+ "train_regions": [
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "fitness_regions": [
+  "uswc",
+  "usegc",
+  "gak",
+  "glna",
+  "prvi",
+  "ushi"
+ ],
+ "train_cycles": [
+  1,
+  16
+ ],
+ "fitness_cycles": [
+  1,
+  16
+ ],
+ "zeroed_features": [],
+ "features": [
+  "mdt",
+  "ssha_filtered",
+  "ugos_filtered",
+  "vgos_filtered",
+  "ugosa_filtered",
+  "vgosa_filtered",
+  "era5_u",
+  "era5_v"
+ ],
+ "stencil_k": 9,
+ "extra_columns": [
+  "f_1e4"
+ ],
+ "n_inputs": 649,
+ "n_train": 858073,
+ "n_test": 849432,
+ "fitness_row_stride": 6,
+ "row_order": "train chronological across the training regions; test grouped by region (region_test_slices)",
+ "region_test_slices": {
+  "uswc": [
+   [
+    0,
+    420160
+   ]
+  ],
+  "usegc": [
+   [
+    420160,
+    801442
+   ]
+  ],
+  "gak": [
+   [
+    801442,
+    801964
+   ]
+  ],
+  "glna": [
+   [
+    801964,
+    802015
+   ]
+  ],
+  "prvi": [
+   [
+    802015,
+    841570
+   ]
+  ],
+  "ushi": [
+   [
+    841570,
+    849432
+   ]
+  ]
+ }
+}

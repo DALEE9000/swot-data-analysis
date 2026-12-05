@@ -83,16 +83,28 @@ VARIANTS.update(LORO)
 P2_LAGS = [3, 6, 12, 18, 24, 48, 96, 192]
 P2_WIND = [f"era5_{c}_lag{h}h" for c in "uv" for h in P2_LAGS]
 FEATSETS = {"fs": ["f_1e4", "sin_doy", "cos_doy"], "w": P2_WIND, "fsw": ["f_1e4", "sin_doy", "cos_doy"] + P2_WIND}
+# Phase 3 (2026-11-30): the cell's physical environment from radar-free sources, <rid>_p3.npz
+# (scripts/phase3_features.py); the transfer experiment asks whether these recover leave-one-region-out skill
+P3 = ["depth_m", "slope", "coast_km", "tide_amp_m", "tide_cur_ms", "mld_m", "ek_ms"]
+FEATSETS.update({"p3": P3, "p3w": P3 + P2_WIND, "p3fsw": FEATSETS["fsw"] + P3})
 PERT_DELTA = 2.0        # m/s added to one wind lag for the response function
 PERT_ROWS = 150_000     # clean test rows per perturbation region
 PERT_REGIONS = ["uswc", "usegc"]
 FEATURES = ["mdt", "ssha_filtered", "ugos_filtered", "vgos_filtered",
             "ugosa_filtered", "vgosa_filtered", "era5_u", "era5_v"]
-K = 3
+# 2026-12-01 hedge: --noloc zeroes every stencil column of these inputs, the ones that are static per cell
+# (mdt is a coordinate in disguise; ugos - ugosa is the mean geostrophic current, also static), so the
+# network cannot identify a cell and must learn a relation that holds on any coast. Folder suffix "~noloc".
+NOLOC = ["mdt", "ugosa_filtered", "vgosa_filtered"]
+K = int(os.environ.get("HOLDOUT_K", "3"))   # 2026-12-02: HOLDOUT_K=7 freezes/reads <rid>_k7.npz (wider stencil for the transfer evolve run)
 LAST_TRAIN_CYCLE = 16
-LAST_CYCLE = 58
+LAST_CYCLE = int(os.environ.get("HOLDOUT_CYCLES_END", "58"))   # 2026-12-02: HOLDOUT_CYCLES_END=16 freezes year one only (<rid>_k9_c16.npz)
 MAX_DT_H = 2.0
 PY = sys.executable
+
+
+def _npz(rid: str) -> Path:
+    return OUT / (rid + ("" if K == 3 else f"_k{K}") + ("" if LAST_CYCLE == 58 else f"_c{LAST_CYCLE}") + ".npz")
 
 
 def log(msg: str) -> None:
@@ -108,7 +120,7 @@ def col(feature: str) -> int:
 # --------------------------------------------------------------------------
 
 def freeze(rid: str, chunk: int | None = None) -> Path:
-    out = OUT / f"{rid}.npz"
+    out = _npz(rid)
     if out.exists():
         log(f"{rid}: {out.name} exists, skipping")
         return out
@@ -180,11 +192,17 @@ def freeze(rid: str, chunk: int | None = None) -> Path:
 
 
 def load_region(rid: str, featset: str | None = None) -> dict:
-    d = np.load(OUT / f"{rid}.npz")
+    d = np.load(_npz(rid))
     out = {k: d[k] for k in d.files}
     if featset:
-        e = np.load(OUT / f"{rid}_p2.npz"); names = list(e["names"])
-        out["X"] = np.hstack([out["X"], e["E"][:, [names.index(c) for c in FEATSETS[featset]]]])
+        cols = {}
+        for tag in ("p2", "p3"):   # 2026-11-30: Phase 3 columns live in <rid>_p3.npz; only the files a set needs are read
+            if (OUT / f"{rid}_{tag}.npz").exists() and any(c in FEATSETS[featset] for c in np.load(OUT / f"{rid}_{tag}.npz")["names"]):
+                e = np.load(OUT / f"{rid}_{tag}.npz"); names = list(e["names"]); E = e["E"]
+                cols.update({c: E[:, names.index(c)] for c in FEATSETS[featset] if c in names})
+        missing = [c for c in FEATSETS[featset] if c not in cols]
+        assert not missing, f"{rid}: feature columns not built: {missing}"
+        out["X"] = np.hstack([out["X"], np.column_stack([cols[c] for c in FEATSETS[featset]])])
     return out
 
 
@@ -223,11 +241,12 @@ def _pert_rows(featset: str, rng: np.random.Generator) -> tuple[np.ndarray, dict
     return np.concatenate(rows), meta
 
 
-def train(variant: str, seed: int = 42, featset: str | None = None, pert: bool = False, learner: str | None = None) -> Path:
+def train(variant: str, seed: int = 42, featset: str | None = None, pert: bool = False, learner: str | None = None,
+          noloc: bool = False) -> Path:
     """Folder: <variant>[+<featset>][@<learner>]; learner None = the champion recipe, "trees" =
     scripts/phase2_trees_candidate.py (LightGBM). A learner run reuses the champion folder's
     data.npz when it exists."""
-    base = f"{variant}+{featset}" if featset else variant
+    base = (f"{variant}+{featset}" if featset else variant) + ("~noloc" if noloc else "")
     vdir = OUT / (f"{base}@{learner}" if learner else base)
     pred_path = vdir / f"pred_seed{seed}.npz"
     if pred_path.exists():
@@ -241,7 +260,7 @@ def train(variant: str, seed: int = 42, featset: str | None = None, pert: bool =
             if (OUT / base / f).exists():
                 (vdir / f).write_bytes((OUT / base / f).read_bytes())
     if not data_path.exists():   # build in a child so this process holds no build memory while training runs
-        subprocess.run([PY, __file__, "--_build_one", variant, featset or "-", "1" if pert else "0"],
+        subprocess.run([PY, __file__, "--_build_one", variant, featset or "-", "1" if pert else "0", "1" if noloc else "0"],
                        cwd=REPO, check=True, env=ENV)
     cand = REPO / "scripts" / f"phase2_{learner}_candidate.py" if learner else \
         REPO / "scripts" / "phase2_candidate.py" if featset else RUN / "candidates" / CHAMPION / "candidate.py"
@@ -263,16 +282,18 @@ def train(variant: str, seed: int = 42, featset: str | None = None, pert: bool =
     return pred_path
 
 
-def build_data(variant: str, featset: str | None, pert: bool) -> None:
+def build_data(variant: str, featset: str | None, pert: bool, noloc: bool = False) -> None:
     """Write <vdir>/data.npz (+ data_meta.json, pert_meta.json): the variant's training rows
     and the test rows of every region, with the feature set's extra columns appended."""
-    vdir = OUT / (f"{variant}+{featset}" if featset else variant); vdir.mkdir(parents=True, exist_ok=True)
+    vdir = OUT / ((f"{variant}+{featset}" if featset else variant) + ("~noloc" if noloc else "")); vdir.mkdir(parents=True, exist_ok=True)
+    zero_cols = [FEATURES.index(f) * K * K + j for f in NOLOC for j in range(K * K)] if noloc else []
     data_path = vdir / "data.npz"
     if True:
         Xtr, Ytr, Ttr = [], [], []
         for rid in VARIANTS[variant]:
             d = load_region(rid, featset)
             m = ~test_mask(d)
+            d["X"][:, zero_cols] = 0.0
             Xtr.append(d["X"][m]); Ytr.append(d["Y"][m]); Ttr.append(d["time"][m])
         Xtr, Ytr, Ttr = (np.concatenate(a) for a in (Xtr, Ytr, Ttr))
         order = np.argsort(Ttr, kind="stable")   # chronological: the recipe validates on its last 10 % of rows
@@ -281,6 +302,7 @@ def build_data(variant: str, featset: str | None, pert: bool) -> None:
         for rid in REGIONS:                       # every region is scored, in-region or not
             d = load_region(rid, featset)
             m = test_mask(d)
+            d["X"][:, zero_cols] = 0.0
             Xte.append(d["X"][m]); spans[rid] = [pos, pos + int(m.sum())]; pos += int(m.sum())
         n_test = pos
         if pert and featset and "w" in featset:   # response-function rows ride along after the test rows
@@ -291,6 +313,7 @@ def build_data(variant: str, featset: str | None, pert: bool) -> None:
         np.savez(data_path, X_train=Xtr, Y_train=Ytr, X_test=Xte, Y_test=np.zeros((len(Xte), 2), np.float32))
         (vdir / "data_meta.json").write_text(json.dumps({
             "variant": variant, "featset": featset, "extra_columns": FEATSETS[featset] if featset else [],
+            "zeroed_features": NOLOC if noloc else [],
             "train_regions": VARIANTS[variant], "train_cycles": [1, LAST_TRAIN_CYCLE],
             "n_train": int(len(Xtr)), "n_test": int(n_test), "n_pert": int(len(Xte) - n_test), "test_spans": spans,
             "features": FEATURES, "stencil_k": K, "row_order": "chronological"}, indent=2), encoding="utf-8")
@@ -306,11 +329,35 @@ def _variant_preds(rid: str) -> dict[str, np.ndarray]:
     out = {}
     for vdir in sorted(p.parent for p in OUT.glob("*/data_meta.json")):
         v = vdir.name
-        s, e = json.load(open(vdir / "data_meta.json"))["test_spans"][rid]
+        meta = json.load(open(vdir / "data_meta.json"))
+        if "variant" not in meta:          # hourly_eval.py folders (hourly_*) share OUT but score elsewhere (2026-12-01)
+            continue
+        s, e = meta["test_spans"][rid]
         preds = [np.load(p)["pred"][s:e] for p in sorted(vdir.glob("pred_seed*.npz"))]
         if preds:
             out[v] = preds
     return out
+
+
+def _loro_linear(rid: str, n_per: int = 300_000, seed: int = 0):
+    """Calibrated geostrophy + linear wind fitted on the year-one rows of the OTHER US regions: the
+    linear control for leave-one-region-out (2026-11-30). A four-coefficient model cannot memorise
+    a coast, so if it transfers where the champion does not, the champion learned local statistics;
+    if it fails too, the limit is in the inputs. Returns predict(G, W) or None outside the US."""
+    if CONT_OF.get(rid) != "us":
+        return None
+    import baselines_eval as be
+    rng = np.random.default_rng(seed); A, Yl = [], []
+    for r in CONTINENTS["us"]:
+        if r == rid or not (OUT / f"{r}.npz").exists():
+            continue
+        o = np.load(OUT / f"{r}.npz"); tr = o["cycle"] <= LAST_TRAIN_CYCLE
+        Xo = o["X"][:, [col("ugos_filtered"), col("vgos_filtered"), col("era5_u"), col("era5_v")]][tr]; Yo = o["Y"][tr]
+        idx = np.flatnonzero(np.isfinite(Xo).all(1) & np.isfinite(Yo).all(1))
+        if len(idx) > n_per:
+            idx = rng.choice(idx, n_per, replace=False)
+        A.append(Xo[idx]); Yl.append(Yo[idx])
+    return be.fit_linear(np.concatenate(A), np.concatenate(Yl))[0] if A else None
 
 
 def score_all(B: int = 1000) -> dict:
@@ -321,7 +368,7 @@ def score_all(B: int = 1000) -> dict:
                "rows": "clean pairing (same grid, |dt| <= 2 h), finite centre-cell SWOT geostrophy and ERA5, "
                        "inside the ERA5 record", "regions": {}}
     for rid in REGIONS:
-        if not (OUT / f"{rid}.npz").exists():
+        if not _npz(rid).exists():
             log(f"{rid}: not frozen, skipped"); continue
         d = load_region(rid)
         tr, te = ~test_mask(d), test_mask(d)
@@ -347,6 +394,9 @@ def score_all(B: int = 1000) -> dict:
                 [be.fit_linear(duacs[tr][:, [c]], Ytr[:, [c]])[0](duacs[:, [c]])[:, 0] for c in range(2)])
             models["duacs_cal+wind_lsq"] = be.fit_linear(np.column_stack([duacs[tr], W[tr]]), Ytr)[0](
                 np.column_stack([duacs, W]))
+        lin = _loro_linear(rid)
+        if lin is not None:
+            models["geos_cal+wind_lsq_loro"] = lin(np.column_stack([G, W]))
         preds = _variant_preds(rid)
         te_idx = np.flatnonzero(te)
         per_seed = {}
@@ -645,6 +695,153 @@ def fig_loro(res: dict) -> None:
     _save(fig, "loro_us")
 
 
+def fig_transfer_p3(res: dict) -> None:
+    """Phase 3 (2026-11-30): does the physical environment (depth, slope, coast distance, tide, MLD,
+    Ekman scale; feature set p3) recover leave-one-region-out skill? Per US region and component:
+    in-region champion with and without p3, LORO with and without p3, the other-continents model
+    with and without p3, and the two linear controls (fitted in-region, fitted on the other US
+    regions). Dots = single seeds."""
+    plt = _mpl()
+    regs = [r for r in CONTINENTS["us"] if r in res["regions"] and f"champion_us_wo_{r}_y1+p3" in res["regions"][r]["overall"]]
+    if not regs:
+        raise RuntimeError("no us_wo_<rid>_y1+p3 run scored yet")
+    bars = [("champion_us_y1", C_CHAMP, "US, own region in training"), ("champion_us_y1+p3", "#005A8C", "US + environment"),
+            ("champion_us_y1~noloc", "#A6D96A", "US, location inputs zeroed"),
+            ("champion_us_y1+p3~noloc", "#7FCDBB", "US + environment, location inputs zeroed"),
+            ("loro", "#56B4E9", "US without this region"), ("loro+p3", "#1F78B4", "US without this region + environment"),
+            ("loro~noloc", "#1A9850", "US without this region, location inputs zeroed"),
+            ("loro+p3~noloc", "#0B5345", "US without this region + environment, location inputs zeroed"),
+            ("champion_not_us_y1", C_AWAY, "other continents"), ("champion_not_us_y1+p3", "#8C3A00", "other continents + environment"),
+            ("geos_cal+wind_lsq", "#BBBBBB", "linear: geostrophy + wind, fitted here"),
+            ("geos_cal+wind_lsq_loro", "#555555", "linear, fitted on the other US regions")]
+    w = 0.9 / len(bars)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3.8), sharey=True)
+    for c, (ax, comp) in enumerate(zip(axes, "uv")):
+        for k, (name, color, label) in enumerate(bars):
+            x = np.arange(len(regs)) + (k - len(bars) / 2 + 0.5) * w
+            vals, seeds = [], []
+            for rid in regs:
+                reg = res["regions"][rid]
+                nm = {"loro": f"champion_us_wo_{rid}_y1", "loro+p3": f"champion_us_wo_{rid}_y1+p3",
+                      "loro~noloc": f"champion_us_wo_{rid}_y1~noloc", "loro+p3~noloc": f"champion_us_wo_{rid}_y1+p3~noloc"}.get(name, name)
+                vals.append(reg["overall"][nm][comp]["r2"] if nm in reg["overall"] else np.nan)
+                seeds.append([r2[c] for r2 in reg.get("per_seed_r2", {}).get(nm, [])])
+            vals = np.array(vals)
+            ax.bar(x, np.clip(vals, -1, None), w, color=color, label=label, zorder=2)
+            for xi, v, sd in zip(x, vals, seeds):
+                if v < -1:
+                    ax.text(xi, -0.98, f"{v:.1f}", ha="center", va="bottom", fontsize=5, rotation=90, color="white", zorder=4)
+                if sd:
+                    ax.plot([xi] * len(sd), np.clip(sd, -1, None), ls="none", marker="o", ms=2.2, mfc="white", mec="k", mew=0.4, zorder=3)
+        ax.axhline(0, color="k", lw=0.8)
+        ax.set_xticks(range(len(regs))); ax.set_xticklabels([_lab(r) for r in regs])
+        ax.set_title(f"R$^2$, {comp} component", loc="left", fontsize=9)
+        ax.set_ylim(-1, 0.7); ax.grid(axis="y", color="0.9", zorder=0)
+    axes[0].set_ylabel("R$^2$ on cycles 017-058 (clipped at $-$1)")
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", ncol=3, frameon=False, bbox_to_anchor=(0.5, -0.2), fontsize=7.5)
+    fig.suptitle("Transfer experiment: leave-one-region-out skill with and without the cell's physical environment "
+                 "(GEBCO depth, slope, coast distance; FES tide amplitude and current; Argo mixed layer; Ekman scale)", fontsize=9.5, y=1.0)
+    fig.tight_layout()
+    _save(fig, "transfer_p3")
+
+
+def _r2(res: dict, rid: str, model: str, comp: str) -> float:
+    o = res["regions"][rid]["overall"].get(model)
+    return o[comp]["r2"] if o else np.nan
+
+
+def _dots(ax, rows, xmin):
+    """Dot plot helper: rows = [(y, label, [(value, color, marker, size)]), ...]; values below xmin are
+    drawn at the edge as a hollow triangle with the number printed."""
+    for y, label, pts in rows:
+        for v, color, marker, size in pts:
+            if np.isnan(v):
+                continue
+            if v < xmin:
+                ax.plot(xmin + 0.01, y, marker="<", ms=5, mfc="white", mec=color, mew=1.2, ls="none", zorder=3, clip_on=False)
+                ax.text(xmin + 0.045, y, f"{v:.1f}", fontsize=6, va="center", color=color, zorder=4)
+            else:
+                ax.plot(v, y, marker=marker, ms=size, mfc=color if marker != "|" else color, mec=color, mew=1.8 if marker == "|" else 0.6,
+                        ls="none", zorder=3)
+
+
+def fig_transfer_noloc(res: dict) -> None:
+    """2026-12-01 static-input ablation, the paper's transfer figure. Per US region, two rows: the region
+    in training ("trained here") and held out ("held out"). A dumbbell from the champion (all inputs) to
+    the same recipe with the static per-cell inputs zeroed (mdt, ugosa, vgosa; --noloc); a grey tick for
+    the linear control fitted on the same rows (in-region, or the other US regions). R2 on cycles 017-058."""
+    plt = _mpl()
+    regs = [r for r in CONTINENTS["us"] if r in res["regions"] and f"champion_us_wo_{r}_y1~noloc" in res["regions"][r]["overall"]]
+    if not regs:
+        raise RuntimeError("no us_wo_<rid>_y1~noloc run scored yet")
+    C_FULL, C_NOLOC, C_LIN = C_CHAMP, "#D55E00", "#666666"
+    xmin = -0.6
+    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.6), sharey=True)
+    for ax, comp in zip(axes, "uv"):
+        rows, yt, yl = [], [], []
+        for i, rid in enumerate(regs):
+            for k, (tag, full, noloc, lin) in enumerate([
+                    ("trained here", "champion_us_y1", "champion_us_y1~noloc", "geos_cal+wind_lsq"),
+                    ("held out", f"champion_us_wo_{rid}_y1", f"champion_us_wo_{rid}_y1~noloc", "geos_cal+wind_lsq_loro")]):
+                y = -(i * 2.6 + k)
+                a, b, c = (_r2(res, rid, m, comp) for m in (full, noloc, lin))
+                ax.plot([max(a, xmin), max(b, xmin)], [y, y], color="0.75", lw=1.4, zorder=2, solid_capstyle="round")
+                rows.append((y, tag, [(c, C_LIN, "|", 9), (a, C_FULL, "o", 6), (b, C_NOLOC, "o", 6)]))
+                yt.append(y); yl.append(f"{_lab(rid)}, {tag}" if k == 0 else tag)
+        _dots(ax, rows, xmin)
+        ax.axvline(0, color="k", lw=0.8, zorder=1)
+        ax.set_xlim(xmin, 0.6); ax.set_xticks(np.arange(-0.6, 0.61, 0.2))
+        ax.grid(axis="x", color="0.92", zorder=0)
+        ax.set_yticks(yt); ax.set_yticklabels(yl, fontsize=7.5)
+        ax.set_title(f"R$^2$, {comp} component", loc="left", fontsize=9)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylim(min(yt) - 0.8, 0.8)
+    h = [plt.Line2D([], [], marker="o", color=C_FULL, ls="none", ms=6, label="network, all inputs"),
+         plt.Line2D([], [], marker="o", color=C_NOLOC, ls="none", ms=6, label="network, static per-cell inputs zeroed (mdt, mean current)"),
+         plt.Line2D([], [], marker="|", color=C_LIN, ls="none", ms=9, mew=1.8, label="linear: calibrated geostrophy + wind, same training rows")]
+    fig.legend(handles=h, loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, -0.1), fontsize=7.5)
+    fig.suptitle("Static per-cell inputs cause the transfer failure: skill on cycles 017-058 with the region in training and held out", fontsize=9.5, y=1.0)
+    fig.tight_layout()
+    _save(fig, "transfer_noloc")
+
+
+def fig_transfer_env(res: dict) -> None:
+    """2026-12-01: the environment question on its own. Per US region held out: the network trained on
+    the other US regions (all inputs), the same plus the environment columns (p3), the same with the
+    static inputs zeroed, and the linear control fitted on the other US regions."""
+    plt = _mpl()
+    regs = [r for r in CONTINENTS["us"] if r in res["regions"] and f"champion_us_wo_{r}_y1+p3~noloc" in res["regions"][r]["overall"]]
+    if not regs:
+        raise RuntimeError("no us_wo_<rid>_y1+p3~noloc run scored yet")
+    series = [("champion_us_wo_{rid}_y1", C_CHAMP, "o", "network"),
+              ("champion_us_wo_{rid}_y1+p3", "#009E73", "s", "network + environment"),
+              ("champion_us_wo_{rid}_y1+p3~noloc", "#CC79A7", "D", "network + environment, static inputs zeroed"),
+              ("geos_cal+wind_lsq_loro", "#666666", "|", "linear, fitted on the other US regions")]
+    xmin = -0.6
+    fig, axes = plt.subplots(1, 2, figsize=(8.6, 2.6), sharey=True)
+    for ax, comp in zip(axes, "uv"):
+        rows = []
+        for i, rid in enumerate(regs):
+            y = -i
+            rows.append((y, rid, [(_r2(res, rid, m.format(rid=rid), comp), c, mk, 9 if mk == "|" else 5.5) for m, c, mk, _ in series]))
+        _dots(ax, rows, xmin)
+        ax.axvline(0, color="k", lw=0.8, zorder=1)
+        ax.set_xlim(xmin, 0.6); ax.set_xticks(np.arange(-0.6, 0.61, 0.2))
+        ax.grid(axis="x", color="0.92", zorder=0)
+        ax.set_yticks([-i for i in range(len(regs))]); ax.set_yticklabels([f"{_lab(r)} held out" for r in regs], fontsize=7.5)
+        ax.set_title(f"R$^2$, {comp} component", loc="left", fontsize=9)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylim(-len(regs) + 0.4, 0.6)
+    h = [plt.Line2D([], [], marker=mk, color=c, ls="none", ms=9 if mk == "|" else 5.5, mew=1.8 if mk == "|" else 0.6, label=l) for _, c, mk, l in series]
+    fig.legend(handles=h, loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, -0.16), fontsize=7.5)
+    fig.suptitle("The coast's physical environment (depth, slope, coast distance, tide, mixed layer, Ekman scale) does not recover held-out skill", fontsize=9.5, y=1.0)
+    fig.tight_layout()
+    _save(fig, "transfer_env")
+
+
 def fig_wind_gain(res: dict) -> None:
     """Top: the explained-variance ladder on the US regions, u and v: DUACS, SWOT geostrophy,
     + instantaneous wind (linear), the champion (has instantaneous wind), + f and season,
@@ -851,7 +1048,7 @@ def fig_grid(res: dict) -> None:
 def figures() -> None:
     res = json.loads((OUT / "results.json").read_text(encoding="utf-8"))
     fig_time(res); fig_time_quarterly(res); fig_grid(res); fig_loro(res); fig_map(res)
-    for f in (fig_wind_gain, fig_wind_response):      # Phase 2 figures; absent runs are skipped
+    for f in (fig_wind_gain, fig_wind_response, fig_transfer_p3, fig_transfer_noloc, fig_transfer_env):      # Phase 2/3 figures; absent runs are skipped
         try:
             f(res)
         except Exception as exc:  # noqa: BLE001
@@ -865,31 +1062,32 @@ def main() -> None:
     ap.add_argument("--freeze", help="region list or all (each region in its own subprocess)")
     ap.add_argument("--train", help="variant list or all")
     ap.add_argument("--seeds", default="42")
-    ap.add_argument("--featset", choices=list(FEATSETS), help="train: append this Phase 2 feature set (folder <variant>+<featset>)")
+    ap.add_argument("--featset", choices=list(FEATSETS), help="train: append this Phase 2/3 feature set (folder <variant>+<featset>)")
     ap.add_argument("--pert", action="store_true", help="train: add wind-perturbation rows to the test set (response function)")
     ap.add_argument("--learner", choices=["trees"], help="train: LightGBM instead of the champion recipe (folder suffix @trees)")
+    ap.add_argument("--noloc", action="store_true", help="train: zero the location-identifying stencil columns (mdt, ugosa, vgosa); folder suffix ~noloc")
     ap.add_argument("--score", action="store_true")
     ap.add_argument("--bootstrap", type=int, default=1000)
     ap.add_argument("--figures", action="store_true")
     ap.add_argument("--chunk", type=int, help="freeze: flatten this many cycles at a time (memory relief for big regions)")
     ap.add_argument("--_freeze_one", help=argparse.SUPPRESS)
-    ap.add_argument("--_build_one", nargs=3, help=argparse.SUPPRESS)
+    ap.add_argument("--_build_one", nargs=4, help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a._freeze_one:
         freeze(a._freeze_one, a.chunk); return
     if a._build_one:
-        v, fs, pt = a._build_one
-        build_data(v, None if fs == "-" else fs, pt == "1"); return
+        v, fs, pt, nl = a._build_one
+        build_data(v, None if fs == "-" else fs, pt == "1", nl == "1"); return
     if a.freeze:
         for rid in (REGIONS if a.freeze == "all" else a.freeze.split(",")):
-            if (OUT / f"{rid}.npz").exists():
+            if _npz(rid).exists():
                 log(f"{rid}: frozen already"); continue
             subprocess.run([PY, __file__, "--_freeze_one", rid] + (["--chunk", str(a.chunk)] if a.chunk else []),
                            cwd=REPO, check=True, env=ENV)
     if a.train:
         for v in (list(VARIANTS) if a.train == "all" else a.train.split(",")):
             for seed in (int(s) for s in a.seeds.split(",")):
-                train(v, seed, a.featset, a.pert, a.learner)
+                train(v, seed, a.featset, a.pert, a.learner, a.noloc)
     if a.score:
         score_all(a.bootstrap)
     if a.figures:

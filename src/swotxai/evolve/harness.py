@@ -219,12 +219,14 @@ def _row_times(flat: dict, keys: list, swot_features: dict) -> np.ndarray:
 
 def protocol_fitness(pred: np.ndarray, Y_test: np.ndarray, X_test: np.ndarray,
                      test_time: np.ndarray, meta: dict, buffer_days: float = 30.0,
-                     regions: list[str] | None = None) -> dict:
+                     regions: list[str] | None = None, floor: float | None = None) -> dict:
     """Paper-protocol fitness (decided 2026-10-29): mean over regions of the
     per-region mean(R2_u, R2_v) on held-out rows that (a) have finite
     centre-cell SWOT geostrophy and (b) lie >= buffer_days after the
     region's last training pass. Regions with too few rows are skipped.
-    The target is whatever Y_test holds (the 25-h detided HFR)."""
+    The target is whatever Y_test holds (the 25-h detided HFR).
+    floor (2026-12-03): clip each region's fitness from below before averaging, so one
+    unbounded negative R2 cannot dominate the mean (None = unchanged legacy behaviour)."""
     feats, k = meta["features"], meta["stencil_k"]
     c = lambda f: feats.index(f) * k * k + k * k // 2
     if "ugos_filtered" in feats and "vgos_filtered" in feats:
@@ -251,8 +253,9 @@ def protocol_fitness(pred: np.ndarray, Y_test: np.ndarray, X_test: np.ndarray,
         sc["n"] = int(len(idx))
         out["per_region"][rid] = sc
         out["regions_used"].append(rid)
-        vals.append(sc["fitness"])
+        vals.append(sc["fitness"] if floor is None else max(sc["fitness"], floor))
     out["fitness"] = float(np.mean(vals)) if vals else float("nan")
+    out["floor"] = floor
     return out
 
 

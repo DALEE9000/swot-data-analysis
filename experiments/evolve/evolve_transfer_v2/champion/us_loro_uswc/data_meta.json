@@ -1,0 +1,52 @@
+{
+ "train_regions": [
+  "usegc",
+  "gak",
+  "glna",
+  "prvi",
+  "ushi",
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "train_cycles": [
+  1,
+  16
+ ],
+ "test_regions": [
+  "uswc"
+ ],
+ "test_cycles": [
+  17,
+  58
+ ],
+ "features": [
+  "mdt",
+  "ssha_filtered",
+  "ugos_filtered",
+  "vgos_filtered",
+  "ugosa_filtered",
+  "vgosa_filtered",
+  "era5_u",
+  "era5_v"
+ ],
+ "stencil_k": 9,
+ "extra_columns": [
+  "f_1e4"
+ ],
+ "n_inputs": 649,
+ "n_train": 3433688,
+ "n_test": 987109,
+ "test_row_stride": 7,
+ "region_test_slices": {
+  "uswc": [
+   [
+    0,
+    987109
+   ]
+  ]
+ }
+}

@@ -1,0 +1,95 @@
+{
+ "train_regions": [
+  "uswc",
+  "usegc",
+  "gak",
+  "glna",
+  "prvi",
+  "ushi",
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "train_cycles": [
+  1,
+  16
+ ],
+ "test_regions": [
+  "au_rot",
+  "au_turq",
+  "au_cof",
+  "au_newc",
+  "au_sag",
+  "au_nwa",
+  "au_corl"
+ ],
+ "test_cycles": [
+  1,
+  58
+ ],
+ "features": [
+  "mdt",
+  "ssha_filtered",
+  "ugos_filtered",
+  "vgos_filtered",
+  "ugosa_filtered",
+  "vgosa_filtered",
+  "era5_u",
+  "era5_v"
+ ],
+ "stencil_k": 9,
+ "extra_columns": [
+  "f_1e4"
+ ],
+ "n_inputs": 649,
+ "n_train": 5954647,
+ "n_test": 774020,
+ "test_row_stride": 2,
+ "region_test_slices": {
+  "au_rot": [
+   [
+    0,
+    39009
+   ]
+  ],
+  "au_turq": [
+   [
+    39009,
+    380790
+   ]
+  ],
+  "au_cof": [
+   [
+    380790,
+    400814
+   ]
+  ],
+  "au_newc": [
+   [
+    400814,
+    459644
+   ]
+  ],
+  "au_sag": [
+   [
+    459644,
+    531571
+   ]
+  ],
+  "au_nwa": [
+   [
+    531571,
+    569644
+   ]
+  ],
+  "au_corl": [
+   [
+    569644,
+    774020
+   ]
+  ]
+ }
+}

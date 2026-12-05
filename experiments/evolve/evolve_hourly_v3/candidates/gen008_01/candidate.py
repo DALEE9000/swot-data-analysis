@@ -1,0 +1,843 @@
+"""SWOTxAI evolve candidate, hourly run v3 (WILDCARD): wide path (reference gen008_00, unchanged)
++ a PHYSICS-PARAMETRIC WIND-RESPONSE KERNEL as the deep path (replaces the stencil CNN).
+
+WIDE PATH: the reference program's closed-form complex-gain linear model (seed machinery +
+slab, wind at target hour, short-memory inertial current, stress memory, CV-selected Coriolis
+scaling and latitude-extrapolation shrink). Unchanged.
+
+DEEP PATH (new): residual Y - wide is modelled as a sum of K learnable damped rotating
+convolution kernels applied to the ERA5 wind history and wind-stress history before the target
+hour (lags 0..48 h, trapezoid quadrature weights):
+    Z_k = sum_l dt_l exp(-r_k l) exp(-i s_k f l) x_l        (x = w or |w| w, complex u + i v)
+    pred = sum_k (F_REF / |f|)^p_k (A_k^w Z_k^w + A_k^tau Z_k^tau)
+r_k (damping), s_k (frequency in units of the local inertial frequency f), p_k (Ekman-type
+latitude scaling) and the complex amplitudes A are about 50 global parameters, trained with
+the R2-band weights and latitude-block early stopping. Frequencies are tied to the local f,
+so the response should extrapolate in latitude. Complex arithmetic makes it exactly rotation-
+equivariant. A closed-form shrink alpha in [0, 1] on the validation block keeps the wide model
+as the fallback.
+
+CONTRACT — the harness calls exactly this function; keep the signature:
+
+    train_and_predict(X_train, Y_train, X_test, params) -> np.ndarray
+
+  X_train : float32 (n_train, d) feature matrix; may contain NaN (stencil
+            padding at swath edges).
+  Y_train : float32 (n_train, 2) targets (u, v) in m/s; NaN marks an invalid
+            component (train on the valid entries only).
+  X_test  : float32 (n_test, d).
+  params  : dict with keys:
+              seed          - int, seed all RNGs with this
+              device        - "cuda" or "cpu"
+              max_epochs    - int, do not train longer than this many epochs
+              time_budget_s - float, soft wall-clock budget for training
+
+  Returns predictions for X_test, shape (n_test, 2), finite everywhere.
+
+Everything below the contract may be rewritten freely. Allowed imports:
+numpy, torch, math, random, time, copy, typing, dataclasses, collections,
+itertools, functools, warnings, sklearn, scipy. No file, network, or OS access.
+"""
+import copy
+import math
+import time
+import warnings
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+FEATURES = ["mdt", "ssha_filtered", "ugos_filtered", "vgos_filtered",
+            "ugosa_filtered", "vgosa_filtered", "era5_u", "era5_v"]
+WLAGS = (0, 3, 6, 9, 12, 15, 18, 21, 24, 36, 48)
+EXTRA = (["offset_h"]
+         + [f"w_u_lag{h}h" for h in WLAGS]
+         + [f"w_v_lag{h}h" for h in WLAGS]
+         + ["slab_u", "slab_v"])
+KF = 9
+NC = KF * KF
+CI = NC // 2
+NST = len(FEATURES) * NC
+_OFF = (KF - 3) // 2
+I3 = [(_OFF + dy) * KF + (_OFF + dx) for dy in range(3) for dx in range(3)]
+iH, iU, iV, iUA, iVA, iWU, iWV = (FEATURES.index(f) * NC for f in (
+    "ssha_filtered", "ugos_filtered", "vgos_filtered", "ugosa_filtered",
+    "vgosa_filtered", "era5_u", "era5_v"))
+_XS = (np.arange(NC) % KF - KF // 2).astype(np.float32)
+_YS = (np.arange(NC) // KF - KF // 2).astype(np.float32)
+BAND_DEG = 2.0
+N_BLOCKS = 5
+TWO_OMEGA_1E4 = 1.4584
+K_BASE = 7
+K_HOUR = 4
+K_LIN = K_BASE + K_HOUR
+SWOT_VECS = [0, 3, 4, 5, 6]
+LAGS_K = (0, 3, 6, 9, 12, 15, 18, 21, 24)
+T_MEM_H = 24.0
+PHASE_PER_H = 0.36
+COMP_E = 0.1
+PLANE_RIDGE = 2.0
+CORR_CLIP = 0.5
+N0_BAND = 2000.0
+VAR_FLOOR = 0.05
+W_CLIP = (0.02, 20.0)
+LAM_REL = 0.1
+RHO = 0.5
+DRO_ITERS = 400
+DRO_ETA = 4.0
+MIN_BAND_ROWS = 20_000
+F0_GRID = tuple(TWO_OMEGA_1E4 * math.sin(math.radians(lat))
+                for lat in (25.0, 40.0, 15.0)) + (0.0,)
+F0_TOL = 0.004
+P_GRID = (0.0, 0.5, 1.0)
+F_REF = TWO_OMEGA_1E4 * math.sin(math.radians(40.0))
+F_MIN = TWO_OMEGA_1E4 * math.sin(math.radians(15.0))
+WIND_POS = (1, 2, K_BASE + 1, K_BASE + 3)
+KAPPA_GRID = (0.0, 0.02, 0.05, 0.1, 0.2, 0.5)
+EXTRAP_TOL = 1e-4
+SHRINK_SWEEPS = 200
+RHO_S = 0.5
+SHRINK_DRO_ITERS = 200
+SHRINK_INNER = 20
+ADV_MIN_SHARE = 0.05
+GATE_Q = 0.01
+GATE_LO = 0.75
+GATE_MAX = 0.5
+GATE_MIN_ROWS = 1000
+NW = len(WLAGS)
+# Deep path: wind-response kernel (this generation).
+S_INIT = (1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.5, 1.5)        # frequency in units of local f
+TAU_INIT = (6.0, 18.0, 48.0, 6.0, 18.0, 48.0, 24.0, 24.0)  # damping time scale, hours
+RATE_MIN, RATE_MAX = 1.0 / 400.0, 1.0                      # per hour
+P_CLIP = (-1.0, 2.0)
+KER_LR = 1e-2
+KER_S_LR = 2e-3
+KER_BS = 32768
+KER_PATIENCE = 4
+KER_TIME_FRAC = 0.70
+INFER_GUARD = 0.85
+N_TR_SUB = 3_000_000
+N_VA_SUB = 500_000
+WIND_SCALE = 10.0
+
+
+def _nz(a):
+    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _lat(f_col):
+    s = np.clip(_nz(np.asarray(f_col, dtype=np.float64)) / TWO_OMEGA_1E4, -1.0, 1.0)
+    return np.degrees(np.arcsin(s))
+
+
+def _extrap_shrink(lat, lo, hi, kappa):
+    d = np.maximum(np.maximum(lo - lat, lat - hi), 0.0)
+    s = 1.0 / (1.0 + kappa * d)
+    return np.where(np.isfinite(s), s, 1.0).astype(np.float32)
+
+
+def _cv_extrap(band_stats, nb, uniq):
+    """Leave-latitude-block CV choice of kappa for s = 1 / (1 + kappa * d)."""
+    if nb < 4 or len(band_stats) < 4:
+        return 0.0
+    n_blocks = min(N_BLOCKS, nb)
+    blk = {b: (b * n_blocks) // nb for b in band_stats}
+    Gt = sum(st[0] for st in band_stats.values())
+    rt = sum(st[1] for st in band_stats.values())
+    b_lo = BAND_DEG * uniq.astype(np.float64)
+    b_hi = b_lo + BAND_DEG
+    rows = []
+    for g in sorted(set(blk.values())):
+        inb = [b for b in band_stats if blk[b] == g]
+        oth = [b for b in band_stats if blk[b] != g]
+        if not inb or not oth:
+            continue
+        G = sum(band_stats[b][0] for b in inb)
+        r = sum(band_stats[b][1] for b in inb)
+        c = _solve(Gt - G, rt - r, LAM_REL)
+        lo = min(b_lo[b] for b in oth)
+        hi = max(b_hi[b] for b in oth)
+        for b in inb:
+            cen = b_lo[b] + 0.5 * BAND_DEG
+            d = max(0.0, lo - cen, cen - hi)
+            Gb, rb, yyb, _ = band_stats[b]
+            rows.append((d, float(c @ Gb @ c), float(c @ rb), float(yyb)))
+    if not rows or not any(rw[0] > 0 for rw in rows):
+        return 0.0
+    d = np.array([rw[0] for rw in rows])
+    a = np.array([rw[1] for rw in rows])
+    bt = np.array([rw[2] for rw in rows])
+    yy = np.array([rw[3] for rw in rows])
+    errs = []
+    for k in KAPPA_GRID:
+        s = 1.0 / (1.0 + k * d)
+        errs.append(float((s * s * a - 2.0 * s * bt + yy).sum()))
+    errs = np.asarray(errs)
+    if not np.isfinite(errs).all():
+        return 0.0
+    tol = EXTRAP_TOL * max(float(yy.sum()), 1e-12)
+    return float(KAPPA_GRID[int(np.flatnonzero(errs <= errs.min() + tol).min())])
+
+
+def _wscale(f_col, p):
+    af = np.maximum(np.abs(_nz(np.asarray(f_col, dtype=np.float64))), F_MIN)
+    return _nz((F_REF / af) ** p).astype(np.float32)
+
+
+def _hourly_vectors(X, chunk=500_000):
+    n = len(X)
+    out = np.zeros((n, K_HOUR, 2), dtype=np.float32)
+    if X.shape[1] != NST + len(EXTRA) + 1:
+        return out
+    isu, isv = NST + EXTRA.index("slab_u"), NST + EXTRA.index("slab_v")
+    i0u, i0v = NST + EXTRA.index("w_u_lag0h"), NST + EXTRA.index("w_v_lag0h")
+    iu = [NST + EXTRA.index(f"w_u_lag{h}h") for h in LAGS_K]
+    iv = [NST + EXTRA.index(f"w_v_lag{h}h") for h in LAGS_K]
+    lag = np.asarray(LAGS_K, dtype=np.float64)
+    dt = np.full(len(lag), 3.0)
+    dt[0] = dt[-1] = 1.5
+    kw = (dt * np.exp(-lag / T_MEM_H))[None, :]
+    ph = (PHASE_PER_H * lag)[None, :]
+    for i in range(0, n, chunk):
+        j = min(n, i + chunk)
+        Xc = X[i:j]
+        out[i:j, 0, 0] = _nz(Xc[:, isu])
+        out[i:j, 0, 1] = _nz(Xc[:, isv])
+        out[i:j, 1, 0] = _nz(Xc[:, i0u])
+        out[i:j, 1, 1] = _nz(Xc[:, i0v])
+        wu = _nz(Xc[:, iu].astype(np.float64))
+        wv = _nz(Xc[:, iv].astype(np.float64))
+        sp = np.sqrt(wu * wu + wv * wv)
+        tu, tv = wu * sp, wv * sp
+        th = _nz(Xc[:, -1].astype(np.float64))[:, None] * ph
+        cs, sn = np.cos(th), np.sin(th)
+        out[i:j, 2, 0] = _nz(((tu * cs + tv * sn) * kw).sum(1))
+        out[i:j, 2, 1] = _nz(((tv * cs - tu * sn) * kw).sum(1))
+        out[i:j, 3, 0] = _nz((tu * kw).sum(1))
+        out[i:j, 3, 1] = _nz((tv * kw).sum(1))
+    return out
+
+
+def _fw(f_col, f0):
+    f = np.asarray(f_col, dtype=np.float64)
+    if f0 <= 0:
+        return np.ones(len(f), dtype=np.float32)
+    f2 = f * f
+    w = f2 / (f2 + f0 * f0)
+    return np.where(np.isfinite(w), w, 1.0).astype(np.float32)
+
+
+def _spatial_split(f_col, seed):
+    n = len(f_col)
+    s = np.clip(np.nan_to_num(f_col.astype(np.float64), nan=0.0) / TWO_OMEGA_1E4,
+                -1.0, 1.0)
+    band = np.floor(np.degrees(np.arcsin(s)) / BAND_DEG).astype(np.int64)
+    uniq, inv, counts = np.unique(band, return_inverse=True, return_counts=True)
+    inv = inv.reshape(-1)
+    nb = len(uniq)
+    if nb >= 4:
+        G = min(N_BLOCKS, nb)
+        row_block = ((np.arange(nb) * G) // nb)[inv]
+        frac = np.bincount(row_block, minlength=G) / max(n, 1)
+        best = None
+        for g in range(G):
+            if 0.01 <= frac[g] <= 0.60:
+                pref = 0 if 0.03 <= frac[g] <= 0.40 else 1
+                key = (pref, abs(frac[g] - 0.15), (g - seed) % G)
+                if best is None or key < best[0]:
+                    best = (key, g)
+        if best is not None:
+            is_val = row_block == best[1]
+            return np.flatnonzero(~is_val), np.flatnonzero(is_val), inv, counts, uniq
+    n_val = max(1, int(n * 0.1))
+    return np.arange(0, n - n_val), np.arange(n - n_val, n), inv, counts, uniq
+
+
+def _group_r2_weights(Ys, mask, band_rank, n_bands):
+    W = np.zeros(mask.shape, dtype=np.float64)
+    valid_all = mask > 0
+    gv = []
+    for c in range(2):
+        yc = Ys[valid_all[:, c], c].astype(np.float64)
+        gv.append(float(yc.var()) if len(yc) > 1 else 1.0)
+    gvar = float(np.mean(gv))
+    gvar = gvar if np.isfinite(gvar) and gvar > 1e-12 else 1.0
+    for c in range(2):
+        valid = valid_all[:, c]
+        br = band_rank[valid]
+        yc = Ys[valid, c].astype(np.float64)
+        cnt = np.bincount(br, minlength=n_bands).astype(np.float64)
+        s1 = np.bincount(br, weights=yc, minlength=n_bands)
+        s2 = np.bincount(br, weights=yc * yc, minlength=n_bands)
+        safe = np.maximum(cnt, 1.0)
+        var = np.maximum(s2 / safe - (s1 / safe) ** 2, VAR_FLOOR * gvar)
+        wb = 1.0 / ((cnt + N0_BAND) * var)
+        W[valid, c] = wb[br]
+    tot = valid_all.sum()
+    if tot > 0 and W.sum() > 0:
+        W /= W.sum() / tot
+        W = np.where(valid_all, np.clip(W, W_CLIP[0], W_CLIP[1]), 0.0)
+        W /= W.sum() / tot
+    else:
+        W = valid_all.astype(np.float64)
+    return _nz(W).astype(np.float32)
+
+
+def _gate(q, q_hi):
+    if not (q_hi > 0):
+        return np.ones(len(q), dtype=np.float32)
+    lo = GATE_LO * q_hi
+    s = np.clip((np.asarray(q, dtype=np.float64) - lo) / max(q_hi - lo, 1e-6), 0.0, 1.0)
+    return np.where(np.isfinite(s), s, 1.0).astype(np.float32)
+
+
+def _compress(x, y):
+    k = (x * x + y * y + COMP_E * COMP_E) ** -0.25
+    return x * k, y * k
+
+
+def _centre_correction(U, Vv):
+    Mg = np.isfinite(U) & np.isfinite(Vv)
+    Mf = Mg.astype(np.float32)
+    cnt = np.maximum(Mf.sum(1), 1.0)
+    cx = (Mf @ _XS) / cnt
+    cy = (Mf @ _YS) / cnt
+    X0 = (_XS[None, :] - cx[:, None]) * Mf
+    Y0 = (_YS[None, :] - cy[:, None]) * Mf
+    sxx = np.einsum("ij,ij->i", X0, X0) + PLANE_RIDGE
+    syy = np.einsum("ij,ij->i", Y0, Y0) + PLANE_RIDGE
+    sxy = np.einsum("ij,ij->i", X0, Y0)
+    det = sxx * syy - sxy * sxy
+    out = []
+    for F in (U, Vv):
+        Fz = np.where(Mg, F, np.float32(0.0))
+        bx = np.einsum("ij,ij->i", X0, Fz)
+        by = np.einsum("ij,ij->i", Y0, Fz)
+        gx = (syy * bx - sxy * by) / det
+        gy = (sxx * by - sxy * bx) / det
+        out.append(np.clip(_nz(-(gx * cx + gy * cy)), -CORR_CLIP, CORR_CLIP))
+    return out[0], out[1]
+
+
+def _lin_vectors(X, chunk=200_000):
+    assert X.shape[1] == NST + 1, X.shape
+    n = len(X)
+    out = np.zeros((n, K_BASE, 2), dtype=np.float32)
+    q = np.zeros(n, dtype=np.float32)
+    cen = np.zeros(n, dtype=bool)
+    for i in range(0, n, chunk):
+        j = min(n, i + chunk)
+        U, Vv = X[i:j, iU:iU + NC], X[i:j, iV:iV + NC]
+        Hh = np.isfinite(X[i:j, iH:iH + NC])
+        q[i:j] = (np.isfinite(U) & np.isfinite(Vv) & Hh).mean(axis=1)
+        cen[i:j] = Hh[:, CI]
+        U3, V3 = U[:, I3], Vv[:, I3]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            u9, v9 = np.nanmean(U, axis=1), np.nanmean(Vv, axis=1)
+            wu = np.nanmean(X[i:j, iWU:iWU + NC][:, I3], axis=1)
+            wv = np.nanmean(X[i:j, iWV:iWV + NC][:, I3], axis=1)
+            mu = np.nanmean(U3 - X[i:j, iUA:iUA + NC][:, I3], axis=1)
+            mv = np.nanmean(V3 - X[i:j, iVA:iVA + NC][:, I3], axis=1)
+            du, dv = _centre_correction(U, Vv)
+        u9, v9 = _nz(u9).astype(np.float64), _nz(v9).astype(np.float64)
+        mu, mv = _nz(mu).astype(np.float64), _nz(mv).astype(np.float64)
+        wu, wv = _nz(wu).astype(np.float64), _nz(wv).astype(np.float64)
+        du, dv = du.astype(np.float64), dv.astype(np.float64)
+        spw = np.sqrt(wu * wu + wv * wv)
+        gcu, gcv = _compress(u9, v9)
+        mcu, mcv = _compress(mu, mv)
+        out[i:j] = _nz(np.stack([
+            np.stack([u9, v9], axis=1),
+            np.stack([wu, wv], axis=1),
+            np.stack([wu * spw, wv * spw], axis=1),
+            np.stack([mu, mv], axis=1),
+            np.stack([gcu, gcv], axis=1),
+            np.stack([mcu, mcv], axis=1),
+            np.stack([du, dv], axis=1),
+        ], axis=1)).astype(np.float32)
+    return out, q, cen
+
+
+def _combine(a, b, V):
+    vx, vy = V[..., 0], V[..., 1]
+    pu = (a * vx - b * vy).sum(-1)
+    pv = (a * vy + b * vx).sum(-1)
+    return pu, pv
+
+
+def _gram(V, Y, WM, idx, chunk=500_000):
+    d = 2 * V.shape[1]
+    G = np.zeros((d, d), dtype=np.float64)
+    r = np.zeros(d, dtype=np.float64)
+    yy, sw = 0.0, 0.0
+    for i in range(0, len(idx), chunk):
+        ii = idx[i:i + chunk]
+        Vc = V[ii].astype(np.float64)
+        vx, vy = Vc[:, :, 0], Vc[:, :, 1]
+        Au = np.concatenate([vx, -vy], axis=1)
+        Av = np.concatenate([vy, vx], axis=1)
+        wu = WM[ii, 0].astype(np.float64)
+        wv = WM[ii, 1].astype(np.float64)
+        yu = Y[ii, 0].astype(np.float64)
+        yv = Y[ii, 1].astype(np.float64)
+        G += Au.T @ (Au * wu[:, None]) + Av.T @ (Av * wv[:, None])
+        r += Au.T @ (wu * yu) + Av.T @ (wv * yv)
+        yy += float((wu * yu * yu).sum() + (wv * yv * yv).sum())
+        sw += float(wu.sum() + wv.sum())
+    return G, r, yy, sw
+
+
+def _solve(G, r, lam_rel):
+    d = G.shape[0]
+    lam = lam_rel * np.trace(G) / d + 1e-12
+    try:
+        c = np.linalg.solve(G + lam * np.eye(d), r)
+    except np.linalg.LinAlgError:
+        c = np.zeros(d)
+    return _nz(c)
+
+
+def _lat_blocks(band_stats, nb):
+    n_blocks = min(N_BLOCKS, nb)
+    per_block = {}
+    for b, st in band_stats.items():
+        g = (b * n_blocks) // nb
+        per_block[g] = st if g not in per_block else tuple(
+            x + y for x, y in zip(per_block[g], st))
+    return list(per_block.values())
+
+
+def _vec_index(j, n_cand, pi=0):
+    h0 = 5 * n_cand + 2
+    vec = [j, n_cand, n_cand + 1, n_cand + 2 + j,
+           2 * n_cand + 2 + j, 3 * n_cand + 2 + j, 4 * n_cand + 2 + j] + [
+               h0 + k for k in range(K_HOUR)]
+    if pi > 0:
+        x0 = h0 + K_HOUR + (pi - 1) * len(WIND_POS)
+        for m, pos in enumerate(WIND_POS):
+            vec[pos] = x0 + m
+    return vec
+
+
+def _coef_index(j, n_cand, kx, pi=0):
+    vec = _vec_index(j, n_cand, pi)
+    return vec + [kx + k for k in vec]
+
+
+def _pick_f0(band_stats, nb, n_cand, kx):
+    cands = [(j, pi) for pi in range(len(P_GRID)) for j in range(n_cand)]
+    if nb < 4 or not band_stats:
+        return 0, 0
+    blocks = _lat_blocks(band_stats, nb)
+    if len(blocks) < 3:
+        return 0, 0
+    Gt = sum(st[0] for st in blocks)
+    rt = sum(st[1] for st in blocks)
+    scores = []
+    for j, pi in cands:
+        ix = _coef_index(j, n_cand, kx, pi)
+        sel = np.ix_(ix, ix)
+        err, den = 0.0, 0.0
+        for G, r, yy, sw in blocks:
+            c = _solve((Gt - G)[sel], (rt - r)[ix], LAM_REL)
+            err += float(c @ G[sel] @ c - 2.0 * (c @ r[ix]) + yy)
+            den += sw
+        scores.append(err / max(den, 1e-12))
+    scores = np.asarray(scores, dtype=np.float64)
+    if not np.isfinite(scores).all():
+        return 0, 0
+    return cands[int(np.flatnonzero(scores <= scores.min() + F0_TOL).min())]
+
+
+def _box_cd(A, bv, s, sweeps):
+    s = s.copy()
+    K = len(s)
+    tiny = 1e-12 * max(float(np.trace(A)), 1e-30)
+    for _ in range(sweeps):
+        for k in range(K):
+            if A[k, k] <= tiny:
+                continue
+            rest = float(A[k] @ s) - A[k, k] * s[k]
+            s[k] = min(1.0, max(0.0, (bv[k] - rest) / A[k, k]))
+    return s
+
+
+def _cv_shrink(band_stats, nb):
+    K = K_LIN
+    ones = np.ones(K, dtype=np.float64)
+    if nb < 4 or not band_stats:
+        return ones
+    blocks = [st for st in _lat_blocks(band_stats, nb) if st[2] > 0]
+    if len(blocks) < 3:
+        return ones
+    Gt = sum(st[0] for st in blocks)
+    rt = sum(st[1] for st in blocks)
+    As, bs = [], []
+    for G, r, yy, _ in blocks:
+        c = _solve(Gt - G, rt - r, LAM_REL)
+        E = np.zeros((K, 2 * K), dtype=np.float64)
+        for k in range(K):
+            E[k, k] = c[k]
+            E[k, K + k] = c[K + k]
+        As.append(E @ G @ E.T / yy)
+        bs.append(E @ r / yy)
+    As, bs = np.stack(As), np.stack(bs)
+    if not (np.isfinite(As).all() and np.isfinite(bs).all()):
+        return ones
+    yys = np.array([st[2] for st in blocks], dtype=np.float64)
+    sws = np.array([st[3] for st in blocks], dtype=np.float64)
+    u = yys / yys.sum()
+
+    def solve_w(w, s0, sweeps):
+        return _box_cd(np.tensordot(w, As, axes=1), w @ bs, s0, sweeps)
+
+    s_mean = solve_w(u, ones, SHRINK_SWEEPS)
+    if not np.isfinite(s_mean).all():
+        return ones
+    adv = sws >= ADV_MIN_SHARE * sws.sum()
+    if RHO_S <= 0 or adv.sum() < 2:
+        return s_mean
+    q = adv / adv.sum()
+    q_avg = np.zeros(len(blocks))
+    s = s_mean
+    for _ in range(SHRINK_DRO_ITERS):
+        q_avg += q
+        s = solve_w((1.0 - RHO_S) * u + RHO_S * q, s, SHRINK_INNER)
+        f = 2.0 * (bs @ s) - np.einsum("i,gij,j->g", s, As, s)
+        if not np.isfinite(f).all():
+            return s_mean
+        q = np.where(adv, q * np.exp(-DRO_ETA * (f - f[adv].min())), 0.0)
+        q /= q.sum()
+    s = solve_w((1.0 - RHO_S) * u + RHO_S * q_avg / SHRINK_DRO_ITERS, s, SHRINK_SWEEPS)
+    return s if np.isfinite(s).all() else s_mean
+
+
+def _dro_gains(band_stats, band_rows, lam_rel, c_fallback):
+    keys = sorted(band_stats)
+    B = len(keys)
+    if B < 3:
+        return c_fallback, None
+    Gs = np.stack([band_stats[b][0] / band_stats[b][2] for b in keys])
+    rs = np.stack([band_stats[b][1] / band_stats[b][2] for b in keys])
+    adv = np.array([band_rows[b] >= MIN_BAND_ROWS for b in keys])
+    if adv.sum() < 3:
+        return c_fallback, None
+    u = np.full(B, 1.0 / B)
+    q = adv / adv.sum()
+    q_avg = np.zeros(B)
+
+    def solve_w(w):
+        return _solve(np.tensordot(w, Gs, axes=1), w @ rs, lam_rel)
+
+    for _ in range(DRO_ITERS):
+        q_avg += q
+        c = solve_w((1.0 - RHO) * u + RHO * q)
+        f = 2.0 * (rs @ c) - np.einsum("i,gij,j->g", c, Gs, c)
+        if not np.isfinite(f).all():
+            return c_fallback, None
+        q = np.where(adv, q * np.exp(-DRO_ETA * (f - f[adv].min())), 0.0)
+        q /= q.sum()
+    w = (1.0 - RHO) * u + RHO * q_avg / DRO_ITERS
+    c = solve_w(w)
+    if not np.isfinite(c).all():
+        return c_fallback, None
+    return c, {b: w[i] / band_stats[b][2] for i, b in enumerate(keys)}
+
+
+def _linear(X_train, Y_train, X_test, seed):
+    """Reference wide model. Returns (p_tr, p_te, train_idx, val_idx, WM, ystd)."""
+    H_tr = _hourly_vectors(X_train)
+    H_te = _hourly_vectors(X_test)
+    if X_train.shape[1] != NST + 1:
+        X_train = np.concatenate([X_train[:, :NST], X_train[:, -1:]], axis=1)
+        X_test = np.concatenate([X_test[:, :NST], X_test[:, -1:]], axis=1)
+
+    f_col = X_train[:, -1].copy()
+    train_idx, val_idx, band_rank, band_counts, uniq = _spatial_split(f_col, seed)
+    nb = len(band_counts)
+    lat_tr = _lat(f_col)
+    lat_lo = float(lat_tr[train_idx].min()) if len(train_idx) else -90.0
+    lat_hi = float(lat_tr[train_idx].max()) if len(train_idx) else 90.0
+
+    Vr, q_tr, cen_tr = _lin_vectors(X_train)
+    q_hi = 0.0
+    if int(cen_tr.sum()) >= GATE_MIN_ROWS:
+        q_hi = float(np.quantile(q_tr[cen_tr], GATE_Q))
+        q_hi = min(q_hi, GATE_MAX) if np.isfinite(q_hi) else 0.0
+    s_tr = _gate(q_tr, q_hi)
+    for k in SWOT_VECS:
+        Vr[:, k] *= s_tr[:, None]
+    del q_tr, cen_tr, s_tr
+    n_cand = len(F0_GRID)
+    fws = [_fw(f_col, f0)[:, None] for f0 in F0_GRID]
+    wss = [_wscale(f_col, p)[:, None] for p in P_GRID[1:]]
+    V = np.concatenate(
+        [np.stack([Vr[:, 0] * w for w in fws], axis=1),
+         Vr[:, 1:3],
+         np.stack([Vr[:, 3] * w for w in fws], axis=1),
+         np.stack([Vr[:, 4] * w for w in fws], axis=1),
+         np.stack([Vr[:, 5] * w for w in fws], axis=1),
+         np.stack([Vr[:, 6] * w for w in fws], axis=1),
+         H_tr,
+         np.stack([vv * w for w in wss
+                   for vv in (Vr[:, 1], Vr[:, 2], H_tr[:, 1], H_tr[:, 3])], axis=1)],
+        axis=1)
+    del Vr, f_col, fws, wss, H_tr
+    kx = V.shape[1]
+    vscale = np.zeros(kx, dtype=np.float64)
+    for k in range(kx):
+        vscale[k] = np.sqrt((V[train_idx, k].astype(np.float64) ** 2).mean())
+    vscale = np.where(np.isfinite(vscale) & (vscale > 1e-8), vscale, 1.0).astype(np.float32)
+    V /= vscale[None, :, None]
+
+    Y = np.asarray(Y_train, dtype=np.float32)
+    mask = np.isfinite(Y).astype(np.float32)
+    Ys = np.nan_to_num(Y, nan=0.0)
+    ystd = float(np.sqrt((Ys[train_idx] ** 2 * mask[train_idx]).sum()
+                         / max(mask[train_idx].sum(), 1.0)))
+    ystd = ystd if np.isfinite(ystd) and ystd > 1e-6 else 1.0
+    Ys = (Ys / ystd).astype(np.float32)
+    WM = _group_r2_weights(Ys, mask, band_rank, nb)
+    del mask
+
+    tb = band_rank[train_idx]
+    rows_sorted = train_idx[np.argsort(tb, kind="stable")]
+    band_rows = np.bincount(tb, minlength=nb)
+    bounds = np.concatenate([[0], np.cumsum(band_rows)])
+    band_stats = {}
+    for b in range(nb):
+        if band_rows[b] == 0:
+            continue
+        st = _gram(V, Ys, WM, rows_sorted[bounds[b]:bounds[b + 1]], chunk=200_000)
+        if st[3] > 0 and st[2] > 0:
+            band_stats[b] = st
+    del rows_sorted
+
+    j_best, p_best = _pick_f0(band_stats, nb, n_cand, kx)
+    f0 = float(F0_GRID[j_best])
+    pw = float(P_GRID[p_best])
+    vec = _vec_index(j_best, n_cand, p_best)
+    ix = _coef_index(j_best, n_cand, kx, p_best)
+    sel = np.ix_(ix, ix)
+    band_stats = {b: (st[0][sel], st[1][ix], st[2], st[3])
+                  for b, st in band_stats.items()}
+    vscale = vscale[vec]
+
+    if band_stats:
+        Gt = sum(st[0] for st in band_stats.values())
+        rt = sum(st[1] for st in band_stats.values())
+    else:
+        Gt, rt, _, _ = _gram(np.ascontiguousarray(V[:, vec]), Ys, WM, train_idx)
+    del Ys
+    c_ridge = _solve(Gt, rt, LAM_REL)
+    c, _ = _dro_gains(band_stats, band_rows, LAM_REL, c_ridge)
+    shrink = _cv_shrink(band_stats, nb)
+    kappa = _cv_extrap(band_stats, nb, uniq)
+    c = np.asarray(c, dtype=np.float64) * np.concatenate([shrink, shrink])
+    c = _nz(c).astype(np.float32)
+    c_a, c_b = c[:K_LIN], c[K_LIN:]
+    del band_stats
+
+    p_tr = np.zeros((len(V), 2), dtype=np.float32)
+    step = 200_000
+    for i in range(0, len(V), step):
+        pu, pv = _combine(c_a[None, :], c_b[None, :], V[i:i + step][:, vec])
+        p_tr[i:i + step] = np.stack([pu, pv], axis=1) * ystd
+    del V
+    if kappa > 0:
+        p_tr *= _extrap_shrink(lat_tr, lat_lo, lat_hi, kappa)[:, None]
+    del lat_tr
+
+    p_te = np.zeros((len(X_test), 2), dtype=np.float32)
+    step = 100_000
+    for i in range(0, len(X_test), step):
+        Xc = X_test[i:i + step]
+        Vb, q_c, _ = _lin_vectors(Xc)
+        s_c = _gate(q_c, q_hi)
+        w_c = s_c * _fw(Xc[:, -1], f0)
+        for k in SWOT_VECS:
+            Vb[:, k] *= w_c[:, None]
+        Hc = H_te[i:i + step]
+        if p_best > 0:
+            ws = _wscale(Xc[:, -1], pw)[:, None]
+            Vb[:, 1] *= ws
+            Vb[:, 2] *= ws
+            Hc = Hc.copy()
+            Hc[:, 1] *= ws
+            Hc[:, 3] *= ws
+        Vl = np.concatenate([Vb, Hc], axis=1)
+        Vl /= vscale[None, :, None]
+        pu, pv = _combine(c_a[None, :], c_b[None, :], Vl)
+        pc = np.stack([pu, pv], axis=1) * ystd
+        if kappa > 0:
+            pc *= _extrap_shrink(_lat(Xc[:, -1]), lat_lo, lat_hi, kappa)[:, None]
+        p_te[i:i + step] = pc
+    return (_nz(p_tr), _nz(p_te), train_idx, val_idx, WM, ystd)
+
+
+# ----------------------------------------------------------------------------- deep path
+def _wind_inputs(X, idx, chunk=500_000):
+    """(n, 2*NW + 1): wind u lags, wind v lags (m/s), f x 1e4."""
+    cols = ([NST + EXTRA.index(f"w_u_lag{h}h") for h in WLAGS]
+            + [NST + EXTRA.index(f"w_v_lag{h}h") for h in WLAGS]
+            + [X.shape[1] - 1])
+    out = np.empty((len(idx), len(cols)), dtype=np.float32)
+    for i in range(0, len(idx), chunk):
+        ii = idx[i:i + chunk]
+        out[i:i + len(ii)] = X[np.ix_(ii, cols)]
+    return _nz(out)
+
+
+def _quad_weights():
+    lag = np.asarray(WLAGS, dtype=np.float64)
+    dt = np.zeros(len(lag))
+    dt[0] = 0.5 * (lag[1] - lag[0])
+    dt[-1] = 0.5 * (lag[-1] - lag[-2])
+    dt[1:-1] = 0.5 * (lag[2:] - lag[:-2])
+    return lag, dt / dt.sum()
+
+
+class _Kernel(nn.Module):
+    """Sum of damped rotating response kernels on wind and stress history."""
+
+    def __init__(self):
+        super().__init__()
+        K = len(S_INIT)
+        self.s = nn.Parameter(torch.tensor(S_INIT, dtype=torch.float32))
+        self.lr = nn.Parameter(torch.log(1.0 / torch.tensor(TAU_INIT, dtype=torch.float32)))
+        self.p = nn.Parameter(torch.zeros(K))
+        self.A = nn.Parameter(torch.zeros(2, K, 2))
+        lag, dt = _quad_weights()
+        self.register_buffer("L", torch.tensor(lag, dtype=torch.float32))
+        self.register_buffer("dt", torch.tensor(dt, dtype=torch.float32))
+
+    def forward(self, W):
+        wu = W[:, :NW] / WIND_SCALE
+        wv = W[:, NW:2 * NW] / WIND_SCALE
+        f = W[:, -1]
+        sp = torch.sqrt(wu * wu + wv * wv)
+        rate = torch.exp(self.lr).clamp(RATE_MIN, RATE_MAX)
+        dec = torch.exp(-rate[:, None] * self.L[None, :]) * self.dt[None, :]      # (K, NW)
+        ph = -(self.s[None, :, None] * (f * PHASE_PER_H)[:, None, None]) * self.L  # (n, K, NW)
+        kr = dec[None] * torch.cos(ph)
+        ki = dec[None] * torch.sin(ph)
+        lfs = torch.log(F_REF / f.abs().clamp_min(F_MIN))
+        amp = torch.exp(self.p.clamp(*P_CLIP)[None, :] * lfs[:, None])             # (n, K)
+        ou = torch.zeros_like(f)
+        ov = torch.zeros_like(f)
+        for m, (xr, xi) in enumerate(((wu, wv), (wu * sp, wv * sp))):
+            xr, xi = xr[:, None, :], xi[:, None, :]
+            zr = (kr * xr - ki * xi).sum(-1)
+            zi = (kr * xi + ki * xr).sum(-1)
+            a, b = self.A[m, :, 0], self.A[m, :, 1]
+            ou = ou + (amp * (a * zr - b * zi)).sum(1)
+            ov = ov + (amp * (a * zi + b * zr)).sum(1)
+        return torch.stack([ou, ov], dim=1)
+
+
+def _ker_predict(net, W, dev, bs=131072):
+    out = np.zeros((len(W), 2), dtype=np.float32)
+    net.eval()
+    with torch.no_grad():
+        for i in range(0, len(W), bs):
+            out[i:i + bs] = net(torch.from_numpy(W[i:i + bs]).to(dev)).cpu().numpy()
+    return _nz(out)
+
+
+def train_and_predict(X_train, Y_train, X_test, params):
+    t0 = time.time()
+    seed = int(params["seed"])
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    budget = float(params.get("time_budget_s", 600.0))
+    deadline = t0 + KER_TIME_FRAC * budget
+    hourly = X_train.shape[1] == NST + len(EXTRA) + 1
+
+    p_tr, p_te, tr, va, WM, ystd = _linear(X_train, Y_train, X_test, seed)
+    if not hourly or len(va) == 0 or len(tr) == 0 or time.time() > deadline:
+        return p_te
+
+    rng = np.random.default_rng(seed)
+    tr_s = tr if len(tr) <= N_TR_SUB else np.sort(rng.choice(tr, N_TR_SUB, replace=False))
+    va_s = va if len(va) <= N_VA_SUB else np.sort(rng.choice(va, N_VA_SUB, replace=False))
+
+    Y = np.asarray(Y_train, dtype=np.float32)
+
+    def resid(idx):
+        Yi = Y[idx]
+        R = (np.nan_to_num(Yi, nan=0.0) - p_tr[idx]) / ystd
+        ok = np.isfinite(Yi)
+        return (np.where(ok, R, 0.0).astype(np.float32),
+                np.where(ok, WM[idx], 0.0).astype(np.float32))
+
+    R_tr, W_tr = resid(tr_s)
+    R_va, W_va = resid(va_s)
+    Wi_tr = _wind_inputs(X_train, tr_s)
+    Wi_va = _wind_inputs(X_train, va_s)
+    del p_tr
+    if time.time() > deadline:
+        return p_te
+
+    dev = torch.device("cuda" if (params.get("device") == "cuda"
+                                  and torch.cuda.is_available()) else "cpu")
+    Xt = torch.from_numpy(Wi_tr).to(dev)
+    Rt = torch.from_numpy(R_tr).to(dev)
+    Wt = torch.from_numpy(W_tr).to(dev)
+
+    net = _Kernel().to(dev)
+    opt = torch.optim.Adam([
+        {"params": [net.s], "lr": KER_S_LR},
+        {"params": [net.lr, net.p, net.A], "lr": KER_LR}])
+    gen = torch.Generator().manual_seed(seed)
+
+    def val_loss():
+        d = _ker_predict(net, Wi_va, dev)
+        return float((W_va * (d - R_va) ** 2).sum() / max(W_va.sum(), 1e-9))
+
+    best = val_loss()
+    best_state = copy.deepcopy(net.state_dict())
+    bad = 0
+    n = len(tr_s)
+    stop = False
+    for ep in range(int(params.get("max_epochs", 50))):
+        net.train()
+        perm = torch.randperm(n, generator=gen).to(dev)
+        for step, i in enumerate(range(0, n, KER_BS)):
+            b = perm[i:i + KER_BS]
+            p = net(Xt[b])
+            w = Wt[b]
+            loss = (w * (p - Rt[b]) ** 2).sum() / w.sum().clamp_min(1.0)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            if step % 20 == 0 and time.time() > deadline:
+                stop = True
+                break
+        vl = val_loss()
+        if not np.isfinite(vl):
+            break
+        if vl < best - 1e-6:
+            best, bad = vl, 0
+            best_state = copy.deepcopy(net.state_dict())
+        else:
+            bad += 1
+        if stop or bad >= KER_PATIENCE:
+            break
+    net.load_state_dict(best_state)
+    del Xt, Rt, Wt, Wi_tr, R_tr, W_tr
+
+    dv = _ker_predict(net, Wi_va, dev)
+    den = float((W_va * dv * dv).sum())
+    alpha = float(np.clip((W_va * dv * R_va).sum() / den, 0.0, 1.0)) if den > 1e-12 else 0.0
+    if not np.isfinite(alpha) or alpha <= 0.0 or time.time() > t0 + INFER_GUARD * budget:
+        return p_te
+
+    out = p_te.copy()
+    step = 500_000
+    for i in range(0, len(X_test), step):
+        idx = np.arange(i, min(len(X_test), i + step))
+        d = _ker_predict(net, _wind_inputs(X_test, idx), dev)
+        out[idx] += alpha * ystd * d
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)

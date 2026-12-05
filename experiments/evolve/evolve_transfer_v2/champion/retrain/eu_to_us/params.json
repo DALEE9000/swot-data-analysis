@@ -1,0 +1,1 @@
+{"seed": 42, "device": "cuda", "max_epochs": 300, "time_budget_s": 3240.0, "m_ens": 2, "save_path": "C:\\Users\\david\\Documents\\columbiaocean\\SWOT-data-analysis\\experiments\\evolve\\evolve_transfer_v2\\champion\\retrain\\eu_to_us\\weights.pt"}

@@ -74,6 +74,9 @@ Built by `scripts/holdout_eval.py --figures` from `experiments/holdout/results.j
 | `hourly_skill_offset` | `hourly_eval.py --figures`. R² against the target hour relative to the SWOT pass (−12 to +12 h) on the detided hourly radar current, uswc and usegc, u and v, for the calibrated geostrophy, the linear fit with the wind at that hour, and the champion copy with offset only, with wind lags and slab current, and with f and season; bands are the block bootstrap over passes. Reads how fast the snapshot's information ages and whether wind history carries the hour. |
 | `hourly_tide_effect` | Same models at offset 0 on the raw hourly target against the detided one: how much of the hourly variance the tidal fit holds. |
 | `hourly_wind_response` | Wind response of the hourly-target model from perturbation rows: change in predicted current per +1 m/s at one lag (0 to 48 h) before the target hour, along and across the wind, with the summed steady-wind response. The hourly counterpart of `wind_response`. |
+| `transfer_p3` | Every transfer variant on the four US regions as grouped bars (twelve per region): in-region and leave-one-region-out, with and without the environment columns, with and without the static inputs zeroed, other continents, both linear controls | the complete table as a picture; too dense for the paper, kept for checking |
+| `transfer_noloc` | Dot plot, two rows per US region (trained here, held out): the champion with all inputs against the same recipe with the static per-cell inputs zeroed (mdt, mean current; `--noloc`), joined by a dumbbell, with a tick for the linear control fitted on the same rows | the paper's transfer figure (2026-12-01): zeroing the static inputs costs 0.02-0.04 in-region and recovers held-out skill to the linear control or above |
+| `transfer_env` | Dot plot, one row per US region held out: the network trained on the other US regions, the same plus the environment columns, the same with the static inputs also zeroed, and the linear control fitted on the other US regions | the environment question on its own: the coast's physical description does not recover transfer |
 | `transfer_grid` | Heat map of R² (mean of u, v): test regions by continent against the seven training sets, the leave-one-region-out model ("US w/o own region": each US row predicted by the recipe trained on the other five US regions) and three baselines; outlined cells are in-continent; us, all and not us are three-seed means | the generalization table |
 | `transfer_map` | World map, one marker per radar region, coloured by R² of the champion trained on the other continents (top) and on the region's own continent (bottom) | the one-glance version |
 
@@ -81,17 +84,21 @@ Built by `scripts/holdout_eval.py --figures` from `experiments/holdout/results.j
 
 Script: `scripts/animate_hfr_regions.py` (needs the hourly archives under
 `HFR_DATA_ROOT` or Z:). MP4s are gitignored; regenerate with the script.
+Since 2026-11-30 every movie sits in a folder named after its region or
+continent (`hfr_animations/<name>/<name>_*.mp4`, 22 folders: 19 regions,
+`north_america`, `europe`, `australia`); the file names below are unchanged.
 One frame per calendar day with data: daily-mean speed (cmocean `speed`,
 0 to 1 m/s on every region so they compare), arrows subsampled to about
 30 across the grid, 50 m coastline, cell count in the title. 1600 px wide
+(colormap cmocean `dense` since 2026-11-30 for the `_hfr_swot` movies, `--cmap`; the older `_daily` movies keep `speed`)
 (200 dpi), Computer Modern text, libx264 CRF 18 High profile, 24 fps.
 
 | File | Shows |
 |---|---|
-| `<region>_daily.mp4` | US HFRNet 6 km archives over their full record (uswc, usegc 2012-2024; prvi, ushi 2010-2025; gak 2017-2025; glna 2022-2025) and the European and IMOS regions over Jul 2023 - Jul 2024 |
-| `<region>_hfr_swot.mp4` | `scripts/animate_hfr_swot.py`: HFR daily mean on the left, SWOT L3 geostrophic current (ugos/vgos filtered) on the swaths that crossed the box that day on the right, same colour and arrow scales; every calendar day of the union of the two records, and when no pass fell on a day the most recent one up to 10 days old is shown with its age in the title. 2400 px wide, panels side by side for tall boxes and stacked for wide ones |
-| `<continent>_hfr_swot.mp4` | Same two panels over one map per continent (`north_america`, `europe`, `australia`), every region drawn on it |
-| `<name>_hfr_swot_since2023.mp4` | The same movies cut to 2023-04-01 onward (calval and science SWOT era), since the full-record films spend their first 3 minutes before SWOT existed |
+| `<region>/<region>_daily.mp4` | US HFRNet 6 km archives over their full record (uswc, usegc 2012-2024; prvi, ushi 2010-2025; gak 2017-2025; glna 2022-2025) and the European and IMOS regions over Jul 2023 - Jul 2024 |
+| `<region>/<region>_hfr_swot.mp4` | `scripts/animate_hfr_swot.py`: HFR daily mean on the left, SWOT L3 geostrophic current (ugos/vgos filtered) on the swaths that crossed the box that day on the right, same colour and arrow scales; every calendar day of the union of the two records, and when no pass fell on a day the most recent one up to 10 days old is shown with its age in the title. 2400 px wide, panels side by side for tall boxes and stacked for wide ones |
+| `<continent>/<continent>_hfr_swot.mp4` | Same two panels over one map per continent (`north_america`, `europe`, `australia`), every region drawn on it |
+| `<name>/<name>_hfr_swot_since2023.mp4` | The same movies cut to 2023-04-01 onward (calval and science SWOT era), since the full-record films spend their first 3 minutes before SWOT existed |
 
 ## methods/ — schematic diagrams of each method
 

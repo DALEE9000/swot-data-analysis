@@ -1,0 +1,100 @@
+{
+  "running": true,
+  "settings": {
+    "generations": 25,
+    "children": 4,
+    "budget_usd": 10.0,
+    "llm_model": "claude-cli",
+    "train_max_epochs": 60,
+    "timeout_min": 45.0,
+    "seed": 42
+  },
+  "data_meta": {
+    "pooled": true,
+    "mission": "science",
+    "task": "TRANSFER OBJECTIVE. The training rows come from the US coasts; the fitness rows come from European coasts the model never sees in training. The static per-cell inputs (mdt and the anomaly velocities ugosa/vgosa, whose difference from ugos/vgos is a fixed map) are zeroed in every row, so a cell cannot be identified; a recipe wins only if the relation it learns between sea level anomaly, geostrophic velocity, wind and the radar current holds on a coast it never saw. A four-coefficient linear model (calibrated geostrophy + wind) is the bar to beat.",
+    "train_regions": [
+      "uswc",
+      "usegc",
+      "gak",
+      "glna",
+      "prvi",
+      "ushi"
+    ],
+    "fitness_regions": [
+      "eu_biscay",
+      "eu_galicia",
+      "eu_wmed",
+      "eu_tirlig",
+      "eu_gbight",
+      "eu_norway"
+    ],
+    "train_cycles": [
+      1,
+      16
+    ],
+    "fitness_cycles": [
+      1,
+      16
+    ],
+    "zeroed_features": [
+      "mdt",
+      "ugosa_filtered",
+      "vgosa_filtered"
+    ],
+    "features": [
+      "mdt",
+      "ssha_filtered",
+      "ugos_filtered",
+      "vgos_filtered",
+      "ugosa_filtered",
+      "vgosa_filtered",
+      "era5_u",
+      "era5_v"
+    ],
+    "stencil_k": 3,
+    "n_inputs": 72,
+    "n_train": 5096574,
+    "n_test": 858073,
+    "row_order": "train chronological across the training regions; test grouped by region (region_test_slices)",
+    "region_test_slices": {
+      "eu_biscay": [
+        [
+          0,
+          125294
+        ]
+      ],
+      "eu_galicia": [
+        [
+          125294,
+          455888
+        ]
+      ],
+      "eu_wmed": [
+        [
+          455888,
+          681044
+        ]
+      ],
+      "eu_tirlig": [
+        [
+          681044,
+          749125
+        ]
+      ],
+      "eu_gbight": [
+        [
+          749125,
+          754856
+        ]
+      ],
+      "eu_norway": [
+        [
+          754856,
+          858073
+        ]
+      ]
+    }
+  },
+  "updated_at": "2026-12-01T23:13:30"
+}

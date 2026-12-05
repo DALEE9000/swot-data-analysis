@@ -39,7 +39,7 @@ from build_hfr_multires import index_folder  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "experiments" / "holdout"
-RAW_ROOT = Path(os.environ.get("HFR_DATA_ROOT", r"Z:\data_repository\columbia_oceanography\HFR\Code\Data"))
+RAW_ROOT = Path(os.environ.get("HFR_DATA_ROOT", r"C:\Users\david\Documents\columbiaocean\HFR\Code\Data"))  # 2026-11-29: archive copied back to the 4 TB C:; Z: is the backup
 TRAIN_LAST_CYCLE = 16
 MIN_HOURS = 2000
 # periods in hours: M2, S2, N2, K1, O1

@@ -42,6 +42,7 @@ import xarray as xr
 from swotxai.data_utils import hfr_on_swot
 from swotxai.pipeline.io_utils import _save
 
+REFRESH: list[str] = []   # set from --refresh-cycles in main()
 RAW_ROOT = Path(os.environ.get("HFR_DATA_ROOT", r"C:\Users\david\Documents\columbiaocean\HFR\Code\Data"))
 
 # (region, res) -> raw hourly folder. Defaults (6km, gak 2km) are built by
@@ -231,6 +232,8 @@ def build(target: str, force: bool = False) -> None:
             with open(seed, "rb") as f:
                 result = pickle.load(f)
             log(f"{target}: append mode, {len(result)} cycles already in {seed.name}")
+    for c in REFRESH:   # 2026-11-30: cycles colocated before the radar record reached them are built again
+        result.pop(c, None)
     todo = [c for c in swot if c not in result]
     if not todo:
         log(f"{target}: every cycle in the SWOT pkl is already colocated — skipping")
@@ -267,8 +270,8 @@ def build(target: str, force: bool = False) -> None:
         log(f"{target}/cycle_{cycle}: {len(interp_list)} colocated "
             f"({time.time() - t_start:.0f}s elapsed)")
     _save(result, out)
-    if default_out is not None:
-        _save(result, default_out)
+    if default_out is not None:  # 2026-11-30: NTFS hard link, never a second copy (CLAUDE.md disk rule)
+        default_out.unlink(missing_ok=True); os.link(out, default_out)
     partial.unlink(missing_ok=True)
     log(f"{target}: saved -> {out}{' and ' + default_out.name if default_out else ''} "
         f"({out.stat().st_size / 1e6:.0f} MB, {n_ok} colocated, {n_skip} skipped)")
@@ -278,7 +281,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--targets", default="all")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--refresh-cycles", default="",
+                    help="append mode: comma list of cycles to colocate again although the target pkl has them "
+                         "(cycles first built when the radar record ended before their passes, e.g. 055-059)")
     args = ap.parse_args()
+    global REFRESH
+    REFRESH = [c.strip().zfill(3) for c in args.refresh_cycles.split(",") if c.strip()]
     targets = list(TARGETS) if args.targets == "all" else [
         t.strip() for t in args.targets.split(",")
     ]

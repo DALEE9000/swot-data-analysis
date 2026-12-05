@@ -1,0 +1,88 @@
+{
+ "train_regions": [
+  "uswc",
+  "usegc",
+  "gak",
+  "glna",
+  "prvi",
+  "ushi",
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "train_cycles": [
+  1,
+  16
+ ],
+ "test_regions": [
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "test_cycles": [
+  17,
+  58
+ ],
+ "features": [
+  "mdt",
+  "ssha_filtered",
+  "ugos_filtered",
+  "vgos_filtered",
+  "ugosa_filtered",
+  "vgosa_filtered",
+  "era5_u",
+  "era5_v"
+ ],
+ "stencil_k": 9,
+ "extra_columns": [
+  "f_1e4"
+ ],
+ "n_inputs": 649,
+ "n_train": 5954647,
+ "n_test": 668360,
+ "test_row_stride": 3,
+ "region_test_slices": {
+  "eu_biscay": [
+   [
+    0,
+    73408
+   ]
+  ],
+  "eu_galicia": [
+   [
+    73408,
+    202059
+   ]
+  ],
+  "eu_wmed": [
+   [
+    202059,
+    476091
+   ]
+  ],
+  "eu_tirlig": [
+   [
+    476091,
+    537236
+   ]
+  ],
+  "eu_gbight": [
+   [
+    537236,
+    537236
+   ]
+  ],
+  "eu_norway": [
+   [
+    537236,
+    668360
+   ]
+  ]
+ }
+}

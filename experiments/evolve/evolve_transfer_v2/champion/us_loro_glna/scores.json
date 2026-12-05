@@ -1,0 +1,52 @@
+{
+ "tag": "us_loro_glna",
+ "candidate": "gen021_01",
+ "m_ens": 2,
+ "budget_min": 12.0,
+ "seed": 42,
+ "train_regions": [
+  "uswc",
+  "usegc",
+  "gak",
+  "prvi",
+  "ushi",
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "test_regions": [
+  "glna"
+ ],
+ "test_cycles": [
+  17,
+  58
+ ],
+ "train_seconds": 560.7,
+ "champion": {
+  "fitness": NaN,
+  "fitness_floored": NaN,
+  "pooled": {
+   "rmse_u": 0.11725137082612155,
+   "r2_u": -0.05022263526916504,
+   "rmse_v": 0.051747264776962495,
+   "r2_v": -0.21963655948638916,
+   "fitness": -0.1349295973777771
+  },
+  "per_region": {}
+ },
+ "linear": {
+  "fitness": NaN,
+  "fitness_floored": NaN,
+  "pooled": {
+   "rmse_u": 0.12576105476935182,
+   "r2_u": -0.2081972360610962,
+   "rmse_v": 0.05246748542184732,
+   "r2_v": -0.2538226842880249,
+   "fitness": -0.23100996017456055
+  },
+  "per_region": {}
+ }
+}

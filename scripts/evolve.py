@@ -73,6 +73,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--yes", action="store_true", help="skip the interactive cost confirmation")
+    p.add_argument("--seed-candidate", default=None,
+                   help="candidate.py to use as gen000 instead of the production seed (e.g. a previous run's champion)")
+    p.add_argument("--folds", default=None,
+                   help="comma-separated fold directories (each with data.npz + data_meta.json); one training per fold, "
+                        "fitness = mean over folds (2026-12-02 transfer run)")
     p.add_argument("--data-npz", default=None,
                    help="use a pre-built data.npz instead of running the pipeline (testing)")
     p.add_argument("--pooled", default=None, choices=["calval", "science"],
@@ -82,6 +87,12 @@ def parse_args() -> argparse.Namespace:
                    help="pooled: legacy mean R2 over all held-out rows; per_region_buffered: the paper "
                         "protocol (mean over regions of per-region R2 on SWOT-valid rows >= buffer after training)")
     p.add_argument("--fitness-buffer-days", type=float, default=30.0)
+    p.add_argument("--fitness-floor", type=float, default=None,
+                   help="2026-12-03: clip each region's fitness from below before averaging (per_region_buffered)")
+    p.add_argument("--show-regions", action="store_true",
+                   help="2026-12-03: put the per-region table of the champion and the parent in every prompt")
+    p.add_argument("--show-failures", type=int, default=0,
+                   help="2026-12-03: list the last N failed candidates (timeouts, errors) in every prompt")
     p.add_argument("--regions", default=None,
                    help="comma-separated subset of the pooled mission's regions (data prep AND fitness); "
                         "e.g. uswc,usegc,prvi,ushi drops gak/glna (no SWOT coverage at their radar cells)")
@@ -167,7 +178,17 @@ def main() -> int:
                 return 1
 
     # ---- Data ---------------------------------------------------------------
-    if args.data_npz:
+    folds = None
+    if args.folds:
+        folds = {}
+        for d in args.folds.split(","):
+            d = Path(d.strip()); folds[d.name] = {"npz": str(d / "data.npz"),
+                                                  "meta": json.loads((d / "data_meta.json").read_text(encoding="utf-8"))}
+        first = next(iter(folds.values()))["meta"]
+        data_npz = Path(next(iter(folds.values()))["npz"])
+        data_meta = {k: v for k, v in first.items() if k not in ("region_test_slices", "train_regions", "fitness_regions", "n_train", "n_test")}
+        data_meta["folds"] = {n: {k: f["meta"].get(k) for k in ("train_regions", "fitness_regions", "n_train", "n_test")} for n, f in folds.items()}
+    elif args.data_npz:
         data_npz = Path(args.data_npz)
         data_meta = {}
         meta_path = data_npz.parent / "data_meta.json"
@@ -226,6 +247,8 @@ def main() -> int:
         data_meta=data_meta,
         fitness=args.fitness, fitness_buffer_days=args.fitness_buffer_days,
         fitness_regions=([r.strip() for r in args.regions.split(",")] if args.regions else None),
+        seed_candidate=args.seed_candidate, folds=folds,
+        fitness_floor=args.fitness_floor, show_regions=args.show_regions, show_failures=args.show_failures,
     )
     best = run_evolution(db, data_npz, mutator, settings, log=log)
 

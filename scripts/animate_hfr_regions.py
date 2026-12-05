@@ -7,7 +7,7 @@ each calendar day, and renders one frame per day with data: speed as a
 sequential colour field, arrows subsampled to ~30 across the grid, coastline
 for orientation. Frames are PNGs under archive/hfr_anim_frames/<region>/
 (gitignored, skipped when present, so the job survives hibernation); the
-finished MP4 goes to docs/figures/hfr_animations/<region>_daily.mp4.
+finished MP4 goes to docs/figures/hfr_animations/<region>/<region>_daily.mp4.
 
 Usage:
     python scripts/animate_hfr_regions.py                      # every region
@@ -43,6 +43,11 @@ DATA_ROOT = Path(os.environ.get("HFR_DATA_ROOT", r"C:\Users\david\Documents\colu
 FRAMES = REPO / "archive" / "hfr_anim_frames"
 OUT = REPO / "docs" / "figures" / "hfr_animations"
 VMAX = 1.0        # m/s; colour scale shared by every region so they compare
+CMAP = cmocean.cm.speed   # 2026-11-30: --cmap overrides (any cmocean or matplotlib name)
+
+
+def resolve_cmap(name: str):
+    return getattr(cmocean.cm, name) if hasattr(cmocean.cm, name) else matplotlib.colormaps[name]
 DPI = 200         # 1600 px wide
 plt.rcParams.update({"font.family": "serif", "font.serif": ["cmr10", "Computer Modern Roman", "STIXGeneral"],
                      "mathtext.fontset": "cm", "axes.unicode_minus": False, "font.size": 11})
@@ -108,7 +113,7 @@ class Renderer:
         gl.xformatter = LongitudeFormatter(degree_symbol=deg)
         gl.yformatter = LatitudeFormatter(degree_symbol=deg)
         z = np.full((lat.size, lon.size), np.nan, "float32")
-        self.qm = self.ax.pcolormesh(lon, lat, z, cmap=cmocean.cm.speed, vmin=0, vmax=VMAX,
+        self.qm = self.ax.pcolormesh(lon, lat, z, cmap=CMAP, vmin=0, vmax=VMAX,
                                      transform=ccrs.PlateCarree(), zorder=1)
         cax = self.fig.add_axes([0.87, 0.15, 0.025, 0.68])
         self.fig.colorbar(self.qm, cax=cax, label="daily-mean speed (m/s)")
@@ -165,8 +170,18 @@ def assemble(frames: list[Path], out: Path, fps: int) -> None:
     # CRF 18 in the High profile is visually lossless and plays everywhere
     with imageio.get_writer(out, fps=fps, codec="libx264", quality=None, pixelformat="yuv420p",
                             output_params=["-crf", "18", "-profile:v", "high"]) as w:
+        shape = None
         for f in frames:
-            w.append_data(imageio.imread(f))
+            im = imageio.imread(f)
+            if shape is None:
+                shape = im.shape[:2]
+            elif im.shape[:2] != shape:  # 2026-11-30: frames rendered in different matplotlib builds can differ by a pixel row; crop/pad to the first frame
+                h, w0 = shape
+                pad = np.full((h, w0) + im.shape[2:], 255, dtype=im.dtype)
+                hh, ww = min(h, im.shape[0]), min(w0, im.shape[1])
+                pad[:hh, :ww] = im[:hh, :ww]
+                im = pad
+            w.append_data(im)
     log(f"{out.name}: {len(frames)} frames, {out.stat().st_size / 1e6:.0f} MB")
 
 
@@ -201,9 +216,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--regions", default="all", help="comma list of REGION_META ids, or all")
     ap.add_argument("--fps", type=int, default=24)
+    ap.add_argument("--cmap", default="speed", help="speed colormap: a cmocean name (speed, thermal, matter, dense, amp, tempo, deep_r) or a matplotlib one")
     ap.add_argument("--assemble-only", action="store_true")
     ap.add_argument("--coverage", action="store_true", help="print the day-coverage table and exit")
     a = ap.parse_args()
+    global CMAP
+    CMAP = resolve_cmap(a.cmap)
     if a.coverage:
         coverage()
         return
@@ -212,7 +230,8 @@ def main() -> None:
     for rid in regions:
         frames = sorted((FRAMES / rid).glob("*.png")) if a.assemble_only else render(rid)
         if frames:
-            assemble(frames, OUT / f"{rid}_daily.mp4", a.fps)
+            (OUT / rid).mkdir(exist_ok=True)   # 2026-11-30: one folder per region
+            assemble(frames, OUT / rid / f"{rid}_daily.mp4", a.fps)
     log("done")
 
 

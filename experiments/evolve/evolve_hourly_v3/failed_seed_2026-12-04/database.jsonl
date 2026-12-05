@@ -1,0 +1,1 @@
+{"candidate_id": "gen000_00", "generation": 0, "parent_id": null, "inspiration_ids": [], "status": "failed", "idea": "Seed: scripts\\evolve_hourly_seed.py", "metrics": {}, "fitness": null, "train_seconds": 0.0, "error": "us_to_eu: AssertionError: (3692588, 674)", "llm": {}, "recorded_at": "2026-12-04T07:01:38"}

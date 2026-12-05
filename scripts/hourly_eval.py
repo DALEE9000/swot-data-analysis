@@ -335,7 +335,11 @@ def daily_from_hourly(B: int = 1000) -> dict:
     res = {"daily_ref": DAILY_REF, "offsets": OFFSETS, "regions": {}}
     for rid in REGIONS:
         d = he.load_region(rid)
-        sp = json.loads((OUT / DAILY_REF / "data_meta.json").read_text())["test_spans"][rid]
+        spans_ref = json.loads((OUT / DAILY_REF / "data_meta.json").read_text())["test_spans"]
+        if rid not in spans_ref or any(rid not in json.loads((vdir_of(fs, "detided") / "data_meta.json").read_text())["test_spans"]
+                                       for fs in ("o", "ow", "ofsw") if (vdir_of(fs, "detided") / "pred_seed42.npz").exists()):
+            log(f"{rid}: no hourly rows in a variant (skipped at build), daily comparison skipped"); continue   # 2026-11-30: eu_gbight / au_cof
+        sp = spans_ref[rid]
         daily = np.full((len(d["Y"]), 2), np.nan, np.float32)
         # seed ensemble of the daily reference, so it is compared like for like with the hourly ensembles
         daily[np.where(he.test_mask(d))[0]] = np.mean([np.load(f)["pred"][sp[0]:sp[1]] for f in sorted((OUT / DAILY_REF).glob("pred_seed*.npz"))], axis=0)

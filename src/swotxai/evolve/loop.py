@@ -38,6 +38,11 @@ class EvolveSettings:
     fitness: str = "pooled"            # "pooled" (legacy mean R2 over all held-out rows) or "per_region_buffered"
     fitness_buffer_days: float = 30.0
     fitness_regions: list | None = None  # subset scored by per_region_buffered (None = all regions in the pool)
+    seed_candidate: str | None = None    # 2026-12-01: path of the gen000 program (None = seed_candidate.py)
+    folds: dict | None = None            # 2026-12-02: {name: {"npz": path, "meta": data_meta}}; fitness = mean over folds
+    fitness_floor: float | None = None   # 2026-12-03: per-region fitness clipped from below (per_region_buffered only)
+    show_regions: bool = False           # 2026-12-03: per-region table of champion + parent in every prompt
+    show_failures: int = 0               # 2026-12-03: last N failed candidates (timeouts/errors) listed in every prompt
 
 
 def _select_parent(db: EvolveDB, settings: EvolveSettings, rng: random.Random) -> CandidateRecord:
@@ -128,14 +133,93 @@ def evaluate_candidate(db: EvolveDB, rec: CandidateRecord, code: str,
     return rec
 
 
+def evaluate_candidate_folds(db: EvolveDB, rec: CandidateRecord, code: str, fold_data: dict,
+                             settings: EvolveSettings, log) -> CandidateRecord:
+    """2026-12-02 transfer run: one training per fold (each fold its own data.npz: a training
+    continent and the held-out regions that score it); fitness = mean over folds of the fold's
+    protocol fitness. Per-fold metrics kept under metrics["folds"]."""
+    cand_dir = db.candidate_dir(rec.candidate_id)
+    (cand_dir / "candidate.py").write_text(code, encoding="utf-8")
+    violations = code_violations(code)
+    if violations:
+        rec.status = "rejected"; rec.error = "; ".join(violations[:10]); db.append(rec)
+        log(f"  {rec.candidate_id}: REJECTED ({rec.error[:120]})"); return rec
+    params = {"seed": settings.seed, "device": settings.device, "max_epochs": settings.train_max_epochs,
+              "time_budget_s": settings.timeout_min * 60 * 0.9}
+    folds, secs = {}, 0.0
+    for name, (npz, meta, Y_test, X_test, test_time) in fold_data.items():
+        result = run_candidate(cand_dir / "candidate.py", npz, cand_dir / name, params, timeout_s=settings.timeout_min * 60)
+        secs += float(result.get("train_seconds", 0.0))
+        if result["status"] != "ok":
+            rec.status, rec.error, rec.train_seconds = result["status"], f"{name}: {result['error']}"[:2000], round(secs, 1)
+            db.append(rec); log(f"  {rec.candidate_id}: {rec.status.upper()} in fold {name} ({rec.error.splitlines()[0][:100]})"); return rec
+        pred = np.load(result["predictions_path"])["pred"]
+        sc = score_predictions(pred, Y_test)
+        if settings.fitness == "per_region_buffered":
+            from swotxai.evolve.harness import protocol_fitness
+            prot = protocol_fitness(pred, Y_test, X_test, test_time, meta, settings.fitness_buffer_days, settings.fitness_regions,
+                                    floor=settings.fitness_floor)
+            sc["fitness_pooled"], sc["fitness"], sc["per_region"] = sc["fitness"], prot["fitness"], prot["per_region"]
+        if not folds:
+            try:
+                rec.metrics = {"diagnostics": diagnostics(pred, Y_test, X_test)}
+            except Exception:  # noqa: BLE001
+                rec.metrics = {}
+        folds[name] = sc
+    rec.metrics = {**(rec.metrics or {}), "folds": folds,
+                   **{k: float(np.mean([f[k] for f in folds.values()])) for k in ("r2_u", "r2_v", "fitness")}}
+    rec.fitness, rec.status, rec.train_seconds = rec.metrics["fitness"], "ok", round(secs, 1)
+    db.append(rec)
+    return rec
+
+
+def _context_block(db: EvolveDB, parent: CandidateRecord, settings: EvolveSettings) -> str | None:
+    """2026-12-03: extra prompt context. Per-region (r2_u, r2_v, n) of the champion and the parent for
+    every fold, and the last N failed candidates with their error, so the proposer sees where the rows
+    are and which ideas already timed out. Empty unless show_regions / show_failures are set."""
+    parts = []
+    if settings.show_regions:
+        seen = []
+        for rec in (db.best(), parent):
+            if rec is None or rec.candidate_id in seen or not (rec.metrics or {}).get("folds"):
+                continue
+            seen.append(rec.candidate_id)
+            lines = [f"### {rec.candidate_id} (fitness {rec.fitness:.4f}) per region: fold -> region (r2_u, r2_v, rows)"]
+            for fold, sc in rec.metrics["folds"].items():
+                per = sc.get("per_region") or {}
+                cells = ", ".join(f"{r} ({s['r2_u']:.2f}, {s['r2_v']:.2f}, {s.get('n', 0):,})" for r, s in per.items())
+                lines.append(f"- {fold} (fold fitness {sc.get('fitness', float('nan')):.4f}): {cells}")
+            parts.append("\n".join(lines))
+    if settings.show_failures > 0:
+        failed = [r for r in db.records if not r.ok][-settings.show_failures:]
+        if failed:
+            lines = ["### Recent failed candidates (negative results: do not re-propose the same idea unchanged)"]
+            for r in failed:
+                lines.append(f"- {r.candidate_id} (parent {r.parent_id}): {r.status}: {(r.error or '')[:160]} | idea: {(r.idea or '')[:160]}")
+            parts.append("\n".join(lines))
+    return ("## Context tables\n" + "\n\n".join(parts)) if parts else None
+
+
 def run_evolution(db: EvolveDB, data_npz: Path, mutator, settings: EvolveSettings,
                   log=print) -> CandidateRecord | None:
     """Run (or resume) the evolutionary search. Returns the best candidate."""
     rng = random.Random(settings.seed)
-    _data = np.load(data_npz)
-    Y_test, X_test = _data["Y_test"], _data["X_test"]
-    test_time = _data["test_time"] if "test_time" in _data else None
-    del _data
+    if settings.folds:
+        fold_data = {}
+        for name, f in settings.folds.items():
+            _d = np.load(f["npz"])
+            fold_data[name] = (Path(f["npz"]), f["meta"], _d["Y_test"], _d["X_test"], _d["test_time"] if "test_time" in _d else None)
+            del _d
+        Y_test = X_test = test_time = None
+        def _eval(rec, code):
+            return evaluate_candidate_folds(db, rec, code, fold_data, settings, log)
+    else:
+        _data = np.load(data_npz)
+        Y_test, X_test = _data["Y_test"], _data["X_test"]
+        test_time = _data["test_time"] if "test_time" in _data else None
+        del _data
+        def _eval(rec, code):
+            return evaluate_candidate(db, rec, code, data_npz, Y_test, settings, log, X_test=X_test, test_time=test_time)
     t_start = time.time()
 
     db.save_state(running=True, settings={
@@ -148,12 +232,12 @@ def run_evolution(db: EvolveDB, data_npz: Path, mutator, settings: EvolveSetting
     try:
         # --- Generation 0: the seed (current production ANN code). -----------
         if not any(r.candidate_id == "gen000_00" for r in db.records):
-            seed_code = (Path(__file__).parent / "seed_candidate.py").read_text(encoding="utf-8")
+            seed_path = Path(settings.seed_candidate) if settings.seed_candidate else Path(__file__).parent / "seed_candidate.py"
+            seed_code = seed_path.read_text(encoding="utf-8")
             rec = CandidateRecord(candidate_id="gen000_00", generation=0, parent_id=None,
-                                  idea="Seed: port of the production MLP + train_ann.")
+                                  idea=f"Seed: {seed_path}" if settings.seed_candidate else "Seed: port of the production MLP + train_ann.")
             log("gen000_00: evaluating seed candidate...")
-            rec = evaluate_candidate(db, rec, seed_code, data_npz, Y_test, settings, log,
-                                     X_test=X_test, test_time=test_time)
+            rec = _eval(rec, seed_code)
             if rec.ok:
                 log(f"  seed fitness {rec.fitness:.4f} "
                     f"(r2_u {rec.metrics['r2_u']:.4f}, r2_v {rec.metrics['r2_v']:.4f}, "
@@ -201,6 +285,7 @@ def run_evolution(db: EvolveDB, data_npz: Path, mutator, settings: EvolveSetting
                         db.code_of(inspiration.candidate_id) if inspiration else None,
                         settings.data_meta,
                         wildcard=wildcard,
+                        extra=_context_block(db, parent, settings),
                     )
                 except Exception as exc:  # noqa: BLE001 — API/parse failure is a data point
                     rec = CandidateRecord(candidate_id=cid, generation=gen,
@@ -218,8 +303,7 @@ def run_evolution(db: EvolveDB, data_npz: Path, mutator, settings: EvolveSetting
                     inspiration_ids=[inspiration.candidate_id] if inspiration else [],
                     idea=("[wildcard] " + idea) if wildcard else idea, llm=usage,
                 )
-                rec = evaluate_candidate(db, rec, code, data_npz, Y_test, settings, log,
-                                         X_test=X_test, test_time=test_time)
+                rec = _eval(rec, code)
 
                 n_done_evolved += 1
                 best = db.best()

@@ -1,0 +1,125 @@
+{
+ "pooled": true,
+ "mission": "science",
+ "fold": "us_to_eu",
+ "target": "detided hourly current at offset_h",
+ "offsets": [
+  -12,
+  -9,
+  -6,
+  -3,
+  0,
+  3,
+  6,
+  9,
+  12
+ ],
+ "task": "HOURLY TRANSFER OBJECTIVE (v3, 2026-12-03). Same three folds as the daily transfer run (us_to_eu, eu_to_us, mid_to_edge; train on one set of coasts, score on coasts never trained on), but the target is the DETIDED radar current at one stated hour, offset_h hours from the SWOT pass (offset drawn uniformly from -12 .. +12 h every 3 h, one offset per row), not the 25 h mean. Fitness = mean over folds of the mean over held-out regions of max(mean(R2_u, R2_v), -1). INPUT LAYOUT: 8 base fields x 81 stencil cells (9x9, feature-major, row-major, centre at index 40) = columns 0..647; then the extra columns offset_h, w_u_lag0h, w_u_lag3h, w_u_lag6h, w_u_lag9h, w_u_lag12h, w_u_lag15h, w_u_lag18h, w_u_lag21h, w_u_lag24h, w_u_lag36h, w_u_lag48h, w_v_lag0h, w_v_lag3h, w_v_lag6h, w_v_lag9h, w_v_lag12h, w_v_lag15h, w_v_lag18h, w_v_lag21h, w_v_lag24h, w_v_lag36h, w_v_lag48h, slab_u, slab_v: offset_h is the target hour minus the pass hour; w_<c>_lag<h>h is the ERA5 10 m wind component c at h hours BEFORE THE TARGET HOUR (lag 0 = the wind at the target hour; the stencil era5_u/v columns are the wind at the pass hour); slab_u/v is a slab-model inertial current (Pollard-Millard, 25 m layer, 4 day damping) integrated from the ERA5 wind up to the target hour; the LAST column is f x 1e4 (Coriolis). The seed is the daily transfer champion without its network: it ignores every extra column and predicts the day-mean current at every hour, which is the baseline to beat. The hourly current carries inertial and wind-driven motion the daily mean averaged away; the wind history and the slab current are the inputs that can carry it. mdt, ugosa and vgosa are static per cell and make a model key on location: use them only as the seed does (mean-current direction and magnitude with a latitude-attenuated gain). The per-fold wall clock is params['time_budget_s'] / 0.9 seconds; a candidate that exceeds it scores nothing, so closed-form searches must check time.time(). Failed candidates are listed in the prompt as negative results. MEMORY: X_train is up to 10 GB; keep it on CPU and batch to the 4 GB GPU.",
+ "train_regions": [
+  "uswc",
+  "usegc",
+  "gak",
+  "glna",
+  "prvi",
+  "ushi"
+ ],
+ "fitness_regions": [
+  "eu_biscay",
+  "eu_galicia",
+  "eu_wmed",
+  "eu_tirlig",
+  "eu_gbight",
+  "eu_norway"
+ ],
+ "train_cycles": [
+  1,
+  16
+ ],
+ "fitness_cycles": [
+  1,
+  16
+ ],
+ "zeroed_features": [],
+ "features": [
+  "mdt",
+  "ssha_filtered",
+  "ugos_filtered",
+  "vgos_filtered",
+  "ugosa_filtered",
+  "vgosa_filtered",
+  "era5_u",
+  "era5_v"
+ ],
+ "stencil_k": 9,
+ "extra_columns": [
+  "offset_h",
+  "w_u_lag0h",
+  "w_u_lag3h",
+  "w_u_lag6h",
+  "w_u_lag9h",
+  "w_u_lag12h",
+  "w_u_lag15h",
+  "w_u_lag18h",
+  "w_u_lag21h",
+  "w_u_lag24h",
+  "w_u_lag36h",
+  "w_u_lag48h",
+  "w_v_lag0h",
+  "w_v_lag3h",
+  "w_v_lag6h",
+  "w_v_lag9h",
+  "w_v_lag12h",
+  "w_v_lag15h",
+  "w_v_lag18h",
+  "w_v_lag21h",
+  "w_v_lag24h",
+  "w_v_lag36h",
+  "w_v_lag48h",
+  "slab_u",
+  "slab_v",
+  "f_1e4"
+ ],
+ "n_inputs": 674,
+ "n_train": 3692588,
+ "n_test": 680111,
+ "fitness_row_stride": 1,
+ "row_order": "train chronological across the training regions; test grouped by region (region_test_slices)",
+ "region_test_slices": {
+  "eu_biscay": [
+   [
+    0,
+    98401
+   ]
+  ],
+  "eu_galicia": [
+   [
+    98401,
+    400807
+   ]
+  ],
+  "eu_wmed": [
+   [
+    400807,
+    553330
+   ]
+  ],
+  "eu_tirlig": [
+   [
+    553330,
+    589330
+   ]
+  ],
+  "eu_gbight": [
+   [
+    589330,
+    589330
+   ]
+  ],
+  "eu_norway": [
+   [
+    589330,
+    680111
+   ]
+  ]
+ }
+}

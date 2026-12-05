@@ -152,7 +152,7 @@ def cell_climatology(lat_tr, lon_tr, Y_tr, lat, lon):
     key_tr = pd.MultiIndex.from_arrays([np.round(lat_tr, 3), np.round(lon_tr, 3)])
     tab = pd.DataFrame(Y_tr, index=key_tr).groupby(level=[0, 1]).mean()
     key = pd.MultiIndex.from_arrays([np.round(lat, 3), np.round(lon, 3)])
-    out = tab.reindex(key).to_numpy(np.float32)
+    out = tab.reindex(key).to_numpy(np.float32, copy=True)   # pandas 3 returns a read-only view
     g = np.nanmean(Y_tr, 0)
     for c in range(2):
         out[np.isnan(out[:, c]), c] = g[c]

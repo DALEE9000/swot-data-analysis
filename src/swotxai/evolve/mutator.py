@@ -133,7 +133,7 @@ def _diagnostics_block(parent) -> str:
 
 def build_user_prompt(parent, parent_code: str, history, inspiration=None,
                       inspiration_code: str | None = None, data_meta: dict | None = None,
-                      wildcard: bool = False) -> str:
+                      wildcard: bool = False, extra: str | None = None) -> str:
     parts = []
     if data_meta:
         parts.append(f"## Dataset\n{data_meta}")
@@ -158,6 +158,8 @@ def build_user_prompt(parent, parent_code: str, history, inspiration=None,
     diag = _diagnostics_block(parent)
     if diag:
         parts.append(diag)
+    if extra:   # 2026-12-03: per-region tables and recent failures (loop._context_block)
+        parts.append(extra)
     parts.append("Propose the next candidate. Remember: <idea>...</idea> then one ```python block.")
     return "\n\n".join(parts)
 
@@ -186,11 +188,11 @@ class ClaudeMutator:
         self.client = anthropic.Anthropic()
 
     def propose(self, parent, parent_code, history, inspiration=None,
-                inspiration_code=None, data_meta=None, wildcard=False) -> tuple[str, str, dict]:
+                inspiration_code=None, data_meta=None, wildcard=False, extra=None) -> tuple[str, str, dict]:
         """Returns (idea, code, usage) — usage has token counts + cost_usd."""
         user_prompt = build_user_prompt(parent, parent_code, history,
                                         inspiration, inspiration_code, data_meta,
-                                        wildcard=wildcard)
+                                        wildcard=wildcard, extra=extra)
         with self.client.messages.stream(
             model=self.model,
             max_tokens=16000,
@@ -283,11 +285,11 @@ class CLIAgentMutator:
                 out_file.unlink(missing_ok=True)
 
     def propose(self, parent, parent_code, history, inspiration=None,
-                inspiration_code=None, data_meta=None, wildcard=False) -> tuple[str, str, dict]:
+                inspiration_code=None, data_meta=None, wildcard=False, extra=None) -> tuple[str, str, dict]:
         """Returns (idea, code, usage); usage carries the label and $0 cost."""
         prompt = SYSTEM_PROMPT + "\n\n" + build_user_prompt(
             parent, parent_code, history, inspiration, inspiration_code, data_meta,
-            wildcard=wildcard,
+            wildcard=wildcard, extra=extra,
         )
         last_err = None
         for _attempt in range(2):
@@ -314,7 +316,7 @@ class MockMutator:
         self.rng = rng or random.Random(0)
 
     def propose(self, parent, parent_code, history, inspiration=None,
-                inspiration_code=None, data_meta=None, wildcard=False) -> tuple[str, str, dict]:
+                inspiration_code=None, data_meta=None, wildcard=False, extra=None) -> tuple[str, str, dict]:
         hidden = self.rng.choice(["(128, 128)", "(256, 256, 128)", "(512, 256)", "(256, 128, 64)"])
         dropout = self.rng.choice(["0.0", "0.05", "0.1", "0.2"])
         lr = self.rng.choice(["3e-4", "1e-3", "3e-3"])
